@@ -23,7 +23,7 @@ This document is the project-wide design: the principles, the stack and the arch
 | UI | React | |
 | Terminal | xterm.js, with its WebGL renderer and fit add-on | The terminal component VS Code uses. Claude Code's full-screen interface runs in it. |
 | SSH | ssh2 | Pure JavaScript, the same on every OS, with no dependency on an installed OpenSSH. It also provides an SSH server, which the tests use. |
-| Azure | `@azure/identity` (Azure CLI credential), `@azure/arm-compute`, `@azure/arm-network`, `@azure/arm-resources` | |
+| Azure | `@azure/identity` (Azure CLI credential), `@azure/arm-compute`, `@azure/arm-network`, `@azure/arm-resources`, `@azure/arm-resources-subscriptions`, `@azure/arm-authorization` | |
 | AWS | AWS SDK for JavaScript v3: `@aws-sdk/client-ec2`, the credential providers | Later spec |
 | Google Cloud | `@google-cloud/compute`, `google-auth-library` | Later spec |
 | Claude API | `@anthropic-ai/sdk` | Automatic cloud choice, a later spec |
@@ -53,9 +53,14 @@ This document is the project-wide design: the principles, the stack and the arch
         ▼                                     ▼
   Cloud control plane ──── creates ────▶ Session VM (Ubuntu 24.04)
   (Azure, AWS, Google)                    tmux ▸ claude, in the repo
+                                          ccc-agent, run over SSH
 ```
 
 The `core` code (sessions, providers, ssh, secrets interface, store, selector) has no Electron imports, so it runs under Vitest and, later, in a command-line tool. The main process wires it to Electron.
+
+### The VM agent
+
+`ccc-agent` (`src/agent`) is a small Node program built with the app and delivered in each VM's custom data. The app talks to it only over SSH, by running its commands: first-boot progress, writing the secrets (on stdin), configuring Claude Code and git, cloning, starting Claude Code, listing unsaved work and pushing it to a `wip/` branch. A systemd timer runs its idle check, and Claude Code runs it to read the API key. It answers in JSON, and the app treats every answer as untrusted.
 
 ### Providers
 
@@ -64,21 +69,26 @@ Each cloud implements one interface. Only the provider knows its cloud's resourc
 ```ts
 interface CloudProvider {
   readonly id: "azure" | "aws" | "gcp";
-  checkSignIn(): Promise<SignInStatus>;
-  listRegions(): Promise<Region[]>;
-  listSizes(region: string): Promise<VmSize[]>;
-  prepareAccount(settings: AccountSettings): Promise<void>; // network, firewall, roles: once per region
-  allowSshFrom(ip: string): Promise<void>;
+  checkSignIn(): Promise<SignInStatus>; // and who is signed in
+  listSubscriptions(): Promise<Subscription[]>;
+  listRegions(subscriptionId: string): Promise<Region[]>;
+  listSizes(subscriptionId: string, region: string): Promise<VmSize[]>;
+  // The region's network, the SSH rule for this IP and the VM's self-stop role. Safe to run again.
+  prepareAccount(account: AccountSettings, ip: string): Promise<PrepareResult>;
+  allowSshFrom(account: AccountSettings, ip: string): Promise<void>;
   createSessionVm(spec: SessionVmSpec): Promise<SessionVm>; // tagged with the session ID
-  getSessionVm(id: string): Promise<SessionVm | undefined>;
-  listSessionVms(): Promise<SessionVm[]>; // by tag: reattach and cleanup
-  deleteSessionVm(id: string): Promise<void>; // the VM and everything created for it
+  getSessionVm(account: AccountSettings, id: string): Promise<SessionVm | undefined>;
+  listSessionVms(account: AccountSettings): Promise<SessionVm[]>; // by tag: reattach and cleanup
+  startSessionVm(account: AccountSettings, id: string): Promise<SessionVm>; // Resume
+  deleteSessionVm(account: AccountSettings, id: string): Promise<void>; // and all made for it
 }
 ```
 
-A session VM is tagged with the session's ID and the signed-in user's identity, so two people sharing a subscription see only their own sessions.
+`AccountSettings` names the subscription, the region, this installation of the app and the signed-in identity. When the Developer can't create the self-stop role, `prepareAccount` returns the one command an admin runs to create it.
 
-On Azure, each region gets a resource group holding a virtual network, a network security group and its SSH rule. The security group also denies traffic between session VMs. Azure allows it by default inside a virtual network, and sessions must not reach each other. Each VM gets a NIC, a public IP and an OS disk set to be deleted with it. AWS (a security group) and Google Cloud (a firewall rule with a target tag) follow the same shape.
+Every resource a session creates is tagged `ccc-session` (the session's ID), `ccc-owner` (the signed-in identity's object ID) and `ccc-install` (the installation's ID), except two that carry no tags. On Azure those are the VM's OS disk, which Azure creates with the VM without the VM's tags, and the role assignment that lets the VM stop itself, since role assignments take none. The app finds them by names that come from the session's ID: `ccc-<id>-osdisk`, and a GUID derived from the ID. So two people sharing a subscription see only their own sessions, and a leftover can always be found.
+
+On Azure, each installation of the app gets one resource group per region, named `ccc-<install>-<region>`, holding a virtual network, a network security group and its SSH rule. Each computer's firewall then has exactly one SSH rule, for that computer's IP, and each computer only ever touches its own resource group. The security group also denies traffic between session VMs. Azure allows it by default inside a virtual network, and sessions must not reach each other. Each VM gets a NIC, a public IP and an OS disk set to be deleted with it. Disks keep Azure's default encryption at rest. Encryption at host isn't used: it needs a feature registered on each subscription, which most Developers won't have. AWS (a security group) and Google Cloud (a firewall rule with a target tag) follow the same shape.
 
 ### Session lifecycle
 
@@ -94,11 +104,11 @@ On Azure, each region gets a resource group holding a virtual network, a network
     └── delete ◀────── closing: save work ─────▶ deleted
 ```
 
-1. **Creating.** The app generates the session's SSH key pair and an SSH host key, then creates the VM. Cloud-init user-data carries only the public key, the host key and the setup steps. It never carries a token: every process on the VM can read user-data, and the cloud keeps a copy.
-2. **Preparing.** The app connects over SSH, verifying the host key it generated, so the first connection can't be intercepted. It writes the session's tokens to memory-only storage on the VM (a tmpfs file, mode 600), clones the repo, and starts `claude` in a tmux session. The tab shows progress for each step.
+1. **Creating.** The app generates the session's SSH key pair and an SSH host key, then creates the VM. Its custom data carries only the public key, the host key, the setup script and the agent. It never carries a token: the cloud keeps a copy. On the VM only root can read custom data. IMDS user data isn't used, because every process on the VM can read it.
+2. **Preparing.** The app connects over SSH, verifying the host key it generated, so the first connection can't be intercepted. It writes the session's tokens to memory-only storage on the VM: `/run/ccc`, a tmpfs owned by `dev` with mode 700, holding a file with mode 600. Session VMs have no swap, so memory holding a token never reaches the disk. Claude Code gets its API key through its `apiKeyHelper` setting, which runs the agent to read it, so there's no key prompt and no key in Claude Code's config files. Then the app clones the repo and starts `claude` in a tmux session. The tab shows progress for each step.
 3. **Running.** The tab is an xterm.js terminal attached to the tmux session over SSH. Disconnecting never stops Claude Code.
 4. **Closing.** When the tab closes or Claude Code exits, the app lists uncommitted and unpushed work. It pushes it to a `wip/` branch or discards it, as the user chooses. Then it copies the Claude Code transcript to the computer, and deletes the VM.
-5. **Detached and stopped.** A VM with no client connected for the idle limit stops itself, keeping its disk, and costs no compute while stopped. AWS and Google Cloud stop a VM when its OS shuts down. On Azure an OS shutdown leaves the VM allocated and billed, so the VM's managed identity has a role, scoped to that VM only, that lets it deallocate itself.
+5. **Detached and stopped.** A VM with no client connected for the idle limit stops itself, keeping its disk, and costs no compute while stopped. AWS and Google Cloud stop a VM when its OS shuts down. On Azure an OS shutdown leaves the VM allocated and billed, so the VM's managed identity has a role, scoped to that VM only, that lets it deallocate itself. A stopped VM loses `/run/ccc`, so Resume writes the secrets again.
 
 Every VM uses the same paths, so a saved transcript can resume on a new VM in any cloud: the repo is at `/home/dev/work/<owner>/<repo>`.
 
@@ -108,7 +118,7 @@ Every VM uses the same paths, so a saved transcript can resume on a new VM in an
 |---|---|---|
 | The cloud control plane | Nothing: the cloud CLI's own sign-in | Nothing |
 | Claude Code | One of three options: an Anthropic API key; the user's cloud's own Claude, through Claude Code's Bedrock, Vertex AI or Microsoft Foundry mode, signed in by the VM's identity; or a claude.ai token (open question below) | A key or token goes into the tmpfs file. With the cloud's own Claude, nothing: the VM's identity signs in. |
-| GitHub | A fine-grained personal access token, or the user's GitHub CLI sign-in | The token, in the tmpfs file. git uses it through `gh auth setup-git`. |
+| GitHub | A fine-grained personal access token, or the user's GitHub CLI sign-in | The token, in the tmpfs file. git uses it through gh's credential helper. |
 | Cloud access from inside a session | Nothing | The VM's own identity (Azure managed identity, AWS instance role, Google service account), with only the roles the user grants |
 
 Anything running in a session can read that session's tokens: a repo can carry a prompt injection. So the app recommends narrow tokens: a GitHub token limited to the repos the user works on, and a Claude API key in a workspace with a spend limit.
@@ -125,15 +135,17 @@ Anything running in a session can read that session's tokens: a repo can carry a
 
 Until then a session VM starts from stock Ubuntu 24.04 and installs its tools at first boot: about 4 minutes on 16 vCPUs. The images spec has the app build an image in each user's own account. It starts a stock VM, runs the setup script, and saves the result as an Azure Compute Gallery image, an AMI or a Google Cloud image. The setup script is the user's to customize; the repo ships a default. That brings a new tab down to 1 or 2 minutes. The app builds images with the same SDKs. It doesn't bundle Packer, whose Business Source License makes redistribution unclear.
 
-The default setup script starts from the Cloud Contraptions dev VM's `setup.sh`: Docker, git, the GitHub CLI, Node, Python with uv, Rust, Claude Code, tmux, earlyoom and swap, with build jobs capped so one session can't freeze its VM.
+The default setup script starts from the Cloud Contraptions dev VM's `setup.sh`: Docker, git, the GitHub CLI, Node, Python with uv, Rust, Claude Code, tmux and earlyoom, with build jobs capped so one session can't freeze its VM. It leaves out the dev VM's swap, which could write a token to the disk.
 
 ## Security
 
 - **Renderer:** context isolation on, Node integration off, sandboxed, a strict Content-Security-Policy, no remote content. IPC goes through a typed allowlist in the preload script.
 - **Network:** SSH is the only inbound port, open only to the user's current public IP. The app updates the rule when the IP changes. Sign-in is by key only.
 - **Host keys:** generated by the app and pinned, never trusted on first use.
-- **Secrets:** `safeStorage` on the computer, memory-only storage on the VM, never in user-data, logs or the SQLite file.
-- **Roles:** `roles/` holds a minimal Azure custom role, AWS IAM policy and Google custom role for the app's own actions.
+- **Secrets:** `safeStorage` on the computer, memory-only storage on the VM (`/run/ccc`, with no swap), never in custom data, logs or the SQLite file.
+- **Claude Code's folder trust:** the VM setup marks the session's repo folder, and only that folder, as trusted in Claude Code, so a new tab opens on Claude Code and not its "Do you trust this folder?" prompt. The repo's own `.claude` settings, hooks and MCP servers then run without that warning. That reaches nothing a prompt-injected repo couldn't already: anything running in a session can read its tokens (see "Credentials"), and the VM is the boundary.
+- **Disks:** Azure's default encryption at rest, not encryption at host (see "Providers").
+- **Roles:** `roles/` holds a minimal custom role for the app's own actions in each cloud: on Azure, `roles/azure/ccc-app.json`, assigned with a condition that lets it assign only the VM's self-stop role (`roles/azure/ccc-session-stop.json`). The AWS IAM policy and Google custom role come with those clouds.
 - **Telemetry:** none.
 
 ## Testing
@@ -142,7 +154,7 @@ The default setup script starts from the Cloud Contraptions dev VM's `setup.sh`:
 |---|---|---|
 | Unit | core logic: the session state machine, provider request building, parsing | Vitest |
 | Integration | a whole session lifecycle against a fake provider and a real SSH server from ssh2, with no cloud | Vitest |
-| End to end | the packaged app's windows and tabs, driven like a user | Playwright for Electron, on Windows, macOS and Linux in CI |
+| End to end | the built app's windows and tabs, driven like a user, against the fake provider | Playwright for Electron, on Windows, macOS and Linux in CI |
 | Live cloud | a real VM in a real account, opt-in and never in pull-request CI | Vitest, run by hand or by a manual workflow, against a budget-capped test subscription |
 
 ## Release

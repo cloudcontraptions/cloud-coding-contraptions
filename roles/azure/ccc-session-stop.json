@@ -1,0 +1,10 @@
+{
+  "Name": "Cloud Coding Contraptions session self-stop (<first 8 characters of the subscription ID>)",
+  "Description": "Lets a Cloud Coding Contraptions session VM read and deallocate itself. Assigned on each session VM only.",
+  "Actions": [
+    "Microsoft.Compute/virtualMachines/read",
+    "Microsoft.Compute/virtualMachines/deallocate/action"
+  ],
+  "NotActions": [],
+  "AssignableScopes": ["/subscriptions/<subscription-id>"]
+}

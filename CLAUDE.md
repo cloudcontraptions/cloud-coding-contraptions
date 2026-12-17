@@ -13,7 +13,21 @@ Cloud Coding Contraptions is an open-source desktop app (Apache-2.0) for Windows
 
 ## Build Commands
 
-None yet. Spec 0001 sets up the project. Its plan defines `pnpm dev`, `pnpm build`, `pnpm test:all` (the full suite, `specs/README.md`, "Tests"), `pnpm test:e2e` and `pnpm test:live`, and this section lists them once they exist.
+pnpm comes through Corepack: run each command as `corepack pnpm <script>` (or `corepack enable pnpm` once, then `pnpm <script>`). Node 24 or later.
+
+- `pnpm install`: dependencies. Its postinstall rebuilds `better-sqlite3` for Electron.
+- `pnpm dev`: builds the VM agent, then runs the app with hot reload.
+- `pnpm build`: the main, preload and renderer bundles in `out/`, and the agent in `out/agent/ccc-agent.mjs`.
+- `pnpm typecheck`, `pnpm lint`, `pnpm format:check` (`pnpm format` to fix).
+- `pnpm test`: unit and integration tests, under Electron's own Node so native modules load as in the app. One file: `pnpm vitest run <file> -t "<name>"`.
+- `pnpm test:e2e`: builds, then drives the app with Playwright against the fake cloud. One test: `pnpm exec playwright test <file> -g "<name>"`. On Linux it needs a display (`xvfb-run`).
+- `pnpm test:all`: everything above, in the order CI runs it (`specs/README.md`, "Tests").
+- `pnpm test:live`: the live test on Azure (`tests/live`). It creates real VMs and costs money: run it only when the user asks. It needs `az login` and `CCC_LIVE_AZURE_SUBSCRIPTION`, `CCC_LIVE_ANTHROPIC_API_KEY`, `CCC_LIVE_GITHUB_TOKEN` and `CCC_LIVE_GITHUB_REPO` (a scratch repo), and skips without them.
+
+Test-only environment variables, honoured only by an unpackaged build:
+- `CCC_TEST_FAKES=1`: the fake cloud, GitHub and IP lookup instead of the real ones.
+- `CCC_TEST_USER_DATA`: the profile folder, so each test gets a fresh one.
+- `CCC_TEST_FAKE_CLOUD`: the URL of a fake cloud served by another process (`tests/e2e/fake-cloud.ts`), so sessions outlive the app. Without it, the fake cloud runs inside the app.
 
 ## Specs
 
@@ -37,4 +51,4 @@ Features go through the spec workflow in `specs/README.md`: `/spec-new`, `/spec-
 
 ## Current Status
 
-Design phase. `docs/design.md` is written. Spec 0001 (session tabs on Azure) is approved; its plan (`/spec-plan 0001`) comes next. There is no code yet.
+Spec 0001 (session tabs on Azure) is done: the app runs from source on Windows, macOS and Linux. A `pnpm test:live` run on Azure is still owed before its pull request (`specs/0001-session-tabs-on-azure/check.md`). Spec 0002 (sign in with a Claude subscription) is next. Installers, signing and updates follow (`docs/design.md`, "Roadmap").

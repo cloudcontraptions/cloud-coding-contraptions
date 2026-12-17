@@ -1,0 +1,15 @@
+# A single package; this file holds pnpm's settings.
+
+# Refuse package releases younger than 7 days (in minutes), so a compromised release has time to
+# be caught before it lands here.
+minimumReleaseAge: 10080
+
+# Which dependencies may run install scripts.
+# - true: Electron downloads its binary; better-sqlite3 fetches its native build.
+# - false: optional native add-ons that ssh2 falls back from. The app uses ssh2's pure JavaScript
+#   crypto, the same on every OS.
+allowBuilds:
+  better-sqlite3: true
+  cpu-features: false
+  electron: true
+  ssh2: false
