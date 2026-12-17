@@ -56,6 +56,16 @@ describe("settings", () => {
       expect(Object.keys(bad.errors).sort()).toEqual(["region", "subscriptionId", "vmSize"]);
   });
 
+  // Spec 0002 AC-1: the choice is stored only once made, so an older profile is told apart
+  it("keeps how Claude Code signs in, with no default", () => {
+    expect(defaultSettings.claudeAuth).toBeUndefined();
+    for (const claudeAuth of ["subscription", "api-key"]) {
+      const result = validateSettings({ claudeAuth });
+      expect(result.ok && result.settings.claudeAuth).toBe(claudeAuth);
+    }
+    expect(validateSettings({ claudeAuth: "oauth-token" }).ok).toBe(false);
+  });
+
   // Spec 0001 AC-18: session environment variables need valid names and bounded values
   it("validates session environment variable names and values", () => {
     expect(validateSessionEnv({ FOO_BAR: "1", _x9: "two" }).ok).toBe(true);

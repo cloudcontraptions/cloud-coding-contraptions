@@ -1,3 +1,4 @@
+import Database from "better-sqlite3";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -5,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { SessionRecord } from "../sessions/types";
 import { openDb, type Db } from "./db";
 import { MIGRATIONS } from "./migrations";
+import { init } from "./migrations/001-init";
 import { deleteSession, getSession, insertSession, listSessions, updateSession } from "./sessions";
 import { getInstallationId, loadSettings, saveSettings } from "./settings";
 
@@ -37,6 +39,7 @@ function aSession(overrides: Partial<SessionRecord> = {}): SessionRecord {
     state: "creating",
     step: "create-vm",
     error: null,
+    claudeAuth: "api-key",
     createdAt: "2026-12-12T15:00:00.000Z",
     updatedAt: "2026-12-12T15:00:00.000Z",
     ...overrides,
@@ -77,6 +80,33 @@ describe("store", () => {
     expect(listSessions(db).map((s) => s.id)).toEqual(["k7p2x9qa", "m3n4b5v6"]);
     deleteSession(db, "k7p2x9qa");
     expect(getSession(db, "k7p2x9qa")).toBeUndefined();
+  });
+
+  // Spec 0002 AC-9: each session keeps how it signs in. Sessions from before spec 0002 all
+  // opened with the API key, so they keep it
+  it("adds how each session signs in, keeping the key for sessions made before", () => {
+    const oldFile = join(dir, "before-0002.sqlite");
+    const old = new Database(oldFile);
+    old.exec("create table schema_migrations (version integer primary key)");
+    init.up(old);
+    old.prepare("insert into schema_migrations (version) values (1)").run();
+    old
+      .prepare(
+        `insert into sessions (id, name, repo, subscription_id, region, resource_group, vm_name,
+           public_ip, host_key_public, state, step, error, created_at, updated_at)
+         values ('k7p2x9qa', 'cc-app-files-k7p2', 'cloudcontraptions/cc-app-files',
+           '0f8fad5b-d9cb-469f-a165-70867728950e', 'eastus', 'ccc-ab12cd34-eastus', 'ccc-k7p2x9qa',
+           null, 'ssh-ed25519 AAAA', 'running', null, null, '2026-12-12T15:00:00.000Z',
+           '2026-12-12T15:00:00.000Z')`,
+      )
+      .run();
+    old.close();
+
+    db.close();
+    db = openDb(oldFile);
+    expect(getSession(db, "k7p2x9qa")).toMatchObject({ state: "running", claudeAuth: "api-key" });
+    insertSession(db, aSession({ id: "m3n4b5v6", name: "www-x3q9", claudeAuth: "subscription" }));
+    expect(getSession(db, "m3n4b5v6")?.claudeAuth).toBe("subscription");
   });
 
   it("makes the installation ID once", () => {

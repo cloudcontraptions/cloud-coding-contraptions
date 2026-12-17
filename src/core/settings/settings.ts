@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { CLAUDE_AUTHS } from "./claude-auth";
 
 /** Minutes a session may sit idle, with no app connected, before its VM stops itself. */
 export const IDLE_MINUTES_DEFAULT = 120;
@@ -27,6 +28,8 @@ export const settingsSchema = z.object({
     .max(IDLE_MINUTES_MAX, "At most 24 hours")
     .default(IDLE_MINUTES_DEFAULT),
   githubAuth: z.enum(["token", "gh-cli"]).default("token"),
+  /** No default: a profile from before spec 0002 resolves it from whether a key is saved. */
+  claudeAuth: z.enum(CLAUDE_AUTHS).optional(),
 });
 
 /** Non-secret settings. Secrets live in the SecretStore, never here. */

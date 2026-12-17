@@ -141,6 +141,46 @@ describe("configure-claude", () => {
     expect(text).not.toContain(SECRETS.env.NPM_TOKEN);
   });
 
+  // Spec 0002 AC-3: a subscription session's Claude Code has no apiKeyHelper, so it can't get a
+  // key from the app; one left from an earlier configuration is removed
+  it("writes no apiKeyHelper for a subscription session, and removes one already there", async () => {
+    sys = testSystem();
+    mkdirSync(join(sys.paths.home, ".claude"), { recursive: true });
+    writeFileSync(
+      join(sys.paths.home, ".claude", "settings.json"),
+      JSON.stringify({ model: "opus", apiKeyHelper: "/usr/local/bin/ccc-agent api-key" }),
+    );
+    sys.stdin = JSON.stringify({ ...SESSION, claudeAuth: "subscription" });
+    await configureClaude(sys);
+    const settings = JSON.parse(
+      readFileSync(join(sys.paths.home, ".claude", "settings.json"), "utf8"),
+    );
+    expect(settings).not.toHaveProperty("apiKeyHelper");
+    expect(settings.model).toBe("opus");
+    expect(settings.hooks.Stop[0].hooks[0].command).toBe("/usr/local/bin/ccc-agent hook stop");
+
+    // With the key, it's written as before.
+    sys.stdin = JSON.stringify({ ...SESSION, claudeAuth: "api-key" });
+    await configureClaude(sys);
+    expect(
+      JSON.parse(readFileSync(join(sys.paths.home, ".claude", "settings.json"), "utf8"))
+        .apiKeyHelper,
+    ).toBe("/usr/local/bin/ccc-agent api-key");
+  });
+
+  // Spec 0002 AC-9: a session configured before spec 0002 opened with the key, and keeps it
+  it("treats a session with no claudeAuth as an API key session, and refuses an unknown one", async () => {
+    sys = testSystem();
+    sys.stdin = JSON.stringify(SESSION);
+    await configureClaude(sys);
+    expect(
+      JSON.parse(readFileSync(join(sys.paths.home, ".claude", "settings.json"), "utf8"))
+        .apiKeyHelper,
+    ).toBe("/usr/local/bin/ccc-agent api-key");
+    sys.stdin = JSON.stringify({ ...SESSION, claudeAuth: "oauth-token" });
+    await expect(configureClaude(sys)).rejects.toThrow(/claudeAuth/);
+  });
+
   it("refuses an invalid repo or session", async () => {
     sys = testSystem();
     for (const repo of ["../x", "o/r;rm", "o", "o/r/x"]) {
@@ -167,6 +207,46 @@ describe("run-claude", () => {
     expect(launch.env.REGION).toBe("eastus");
     expect(launch.env.ANTHROPIC_API_KEY).toBeUndefined();
     expect(claudeLaunch(sys, true).args).toEqual(["--continue"]);
+  });
+
+  /** What the Developer's variables could carry that Claude Code must never get. */
+  const SMUGGLED = {
+    CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-EXAMPLE",
+    ANTHROPIC_API_KEY: "sk-ant-api03-SMUGGLED",
+    ANTHROPIC_AUTH_TOKEN: "bearer-EXAMPLE",
+    CLAUDE_CODE_USE_BEDROCK: "1",
+    CLAUDE_CODE_USE_VERTEX: "1",
+    CLAUDE_CODE_USE_FOUNDRY: "1",
+  };
+
+  // Spec 0002 AC-7, AC-8: whatever got past Settings, a subscription session's Claude Code gets
+  // no subscription token and nothing that bills around the subscription
+  it("strips the refused variables from a subscription session's Claude Code", async () => {
+    sys = testSystem();
+    const withoutKey = { githubToken: SECRETS.githubToken, env: SECRETS.env };
+    sys.stdin = JSON.stringify({ ...withoutKey, env: { ...SECRETS.env, ...SMUGGLED } });
+    await writeSecrets(sys);
+    sys.stdin = JSON.stringify({ ...SESSION, claudeAuth: "subscription" });
+    await configureClaude(sys);
+    sys.env.ANTHROPIC_API_KEY = "from-the-vm-environment";
+    const { env } = claudeLaunch(sys, false);
+    for (const name of Object.keys(SMUGGLED)) expect(env[name], name).toBeUndefined();
+    expect(env.NPM_TOKEN).toBe("npm_EXAMPLEexample123");
+    expect(env.GH_TOKEN).toBe(SECRETS.githubToken);
+  });
+
+  // Spec 0002 AC-7: an API key session never gets a subscription token either; the Developer's
+  // other variables reach it as before
+  it("strips only the subscription token from an API key session's Claude Code", async () => {
+    sys = testSystem();
+    sys.stdin = JSON.stringify({ ...SECRETS, env: { ...SECRETS.env, ...SMUGGLED } });
+    await writeSecrets(sys);
+    sys.stdin = JSON.stringify({ ...SESSION, claudeAuth: "api-key" });
+    await configureClaude(sys);
+    const { env } = claudeLaunch(sys, false);
+    expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+    expect(env.CLAUDE_CODE_USE_BEDROCK).toBe("1");
+    expect(env.ANTHROPIC_API_KEY).toBe("sk-ant-api03-SMUGGLED");
   });
 });
 

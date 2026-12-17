@@ -1,4 +1,5 @@
 import type { UnsavedWork } from "./agent-client";
+import type { ClaudeAuth } from "../settings/claude-auth";
 
 /** Where a session is in its lifecycle (docs/design.md, "Session lifecycle"). */
 export type SessionState =
@@ -23,6 +24,8 @@ export interface SessionRecord {
   state: SessionState;
   step: SessionStep | null;
   error: string | null;
+  /** How its Claude Code signs in, fixed when it opens (spec 0002 AC-9). */
+  claudeAuth: ClaudeAuth;
   createdAt: string;
   updatedAt: string;
 }
@@ -71,4 +74,6 @@ export interface SessionSummary {
    * deleted: without its key, its work can't be checked.
    */
   orphan: boolean;
+  /** How its Claude Code signs in (spec 0002). Null for an orphan, which has no record. */
+  claudeAuth: ClaudeAuth | null;
 }

@@ -2,7 +2,11 @@ import { describe, expect, it } from "vitest";
 import type { SessionSummary } from "../../shared/ipc";
 import { noTabs, shownTab, tabsReducer, type TabsState } from "./tabs";
 
-const session = (id: string, state: SessionSummary["state"] = "running"): SessionSummary => ({
+const session = (
+  id: string,
+  state: SessionSummary["state"] = "running",
+  claudeAuth: SessionSummary["claudeAuth"] = "api-key",
+): SessionSummary => ({
   id,
   name: `r-${id.slice(0, 4)}`,
   repo: "o/r",
@@ -22,6 +26,8 @@ const session = (id: string, state: SessionSummary["state"] = "running"): Sessio
   stillBilled: false,
   checkFailed: false,
   orphan: false,
+  // Updated: a summary says how its Claude Code signs in (spec 0002).
+  claudeAuth,
 });
 
 function withTabs(...ids: string[]): TabsState {
@@ -100,5 +106,70 @@ describe("the tabs", () => {
       sessions: [session("bbbb2222")],
     });
     expect(again.activeId).toBe("bbbb2222");
+  });
+});
+
+describe("the sign-in note", () => {
+  const starting = (id: string, auth: SessionSummary["claudeAuth"]) =>
+    tabsReducer(tabsReducer(noTabs, { type: "changed", session: session(id, "creating", auth) }), {
+      type: "changed",
+      session: session(id, "preparing", auth),
+    });
+
+  // Spec 0002 AC-3: a subscription session that finishes starting shows the note
+  it("marks a subscription session seen going from starting to running", () => {
+    const state = tabsReducer(starting("aaaa1111", "subscription"), {
+      type: "changed",
+      session: session("aaaa1111", "running", "subscription"),
+    });
+    expect(state.signInNotes).toEqual(["aaaa1111"]);
+    // Later changes keep it.
+    const again = tabsReducer(state, {
+      type: "changed",
+      session: session("aaaa1111", "running", "subscription"),
+    });
+    expect(again.signInNotes).toEqual(["aaaa1111"]);
+  });
+
+  it("doesn't mark a key session, a reattached one or a resumed one", () => {
+    const key = tabsReducer(starting("aaaa1111", "api-key"), {
+      type: "changed",
+      session: session("aaaa1111", "running", "api-key"),
+    });
+    expect(key.signInNotes).toEqual([]);
+    const reattached = tabsReducer(noTabs, {
+      type: "list",
+      sessions: [session("bbbb2222", "running", "subscription")],
+    });
+    expect(reattached.signInNotes).toEqual([]);
+    const resumed = tabsReducer(
+      tabsReducer(noTabs, {
+        type: "changed",
+        session: session("cccc3333", "stopped", "subscription"),
+      }),
+      { type: "changed", session: session("cccc3333", "running", "subscription") },
+    );
+    expect(resumed.signInNotes).toEqual([]);
+  });
+
+  it("forgets the mark on Dismiss, and when the tab closes", () => {
+    const running = (id: string) =>
+      ({ type: "changed", session: session(id, "running", "subscription") }) as const;
+    let state = tabsReducer(starting("aaaa1111", "subscription"), running("aaaa1111"));
+    state = tabsReducer(
+      tabsReducer(state, {
+        type: "changed",
+        session: session("bbbb2222", "creating", "subscription"),
+      }),
+      running("bbbb2222"),
+    );
+    expect(state.signInNotes).toEqual(["aaaa1111", "bbbb2222"]);
+    state = tabsReducer(state, { type: "dismiss-note", id: "aaaa1111" });
+    expect(state.signInNotes).toEqual(["bbbb2222"]);
+    state = tabsReducer(state, {
+      type: "changed",
+      session: session("bbbb2222", "deleted", "subscription"),
+    });
+    expect(state.signInNotes).toEqual([]);
   });
 });

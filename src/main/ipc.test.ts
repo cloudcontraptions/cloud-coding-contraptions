@@ -8,6 +8,7 @@ import { createLog } from "../core/log";
 import { FAKE_REGION, FAKE_SUBSCRIPTION, FakeProvider } from "../core/providers/fake/fake-provider";
 import { MemorySecrets } from "../core/secrets/memory";
 import { SECRET_NAMES } from "../core/secrets/secret-store";
+import { billingVariableMessage, OAUTH_TOKEN_MESSAGE } from "../core/settings/claude-auth";
 import { SessionError, type SessionSummary } from "../core/sessions/session-manager";
 import { openDb, type Db } from "../core/store/db";
 import { loadSettings } from "../core/store/settings";
@@ -64,7 +65,10 @@ const BAD: Record<InvokeChannel | SendChannel, unknown[]> = {
   "secrets:status": [{}, 1],
   "secrets:save": [
     {},
-    { githubAuth: "token", anthropicApiKey: "" },
+    // Updated: how Claude Code signs in is part of every save (spec 0002).
+    { githubAuth: "token" },
+    { githubAuth: "token", claudeAuth: "oauth-token" },
+    { githubAuth: "token", claudeAuth: "api-key", anthropicApiKey: "" },
     { githubAuth: "token", githubToken: "has space" },
     { githubAuth: "token", githubToken: "x".repeat(5000) },
     { githubAuth: "token", sessionEnv: { "1BAD": "x" } },
@@ -111,6 +115,7 @@ const GOOD: Record<InvokeChannel | SendChannel, unknown> = {
   "secrets:status": undefined,
   "secrets:save": {
     githubAuth: "token",
+    claudeAuth: "api-key",
     anthropicApiKey: "sk-ant-x",
     githubToken: "github_pat_x",
     sessionEnv: { NPM_TOKEN: "x" },
@@ -298,6 +303,8 @@ describe("the main process handlers", () => {
   let quit: boolean[];
   let provider: FakeProvider;
 
+  let logLines: string[];
+
   function register(options: { secrets?: MemorySecrets } = {}) {
     if (options.secrets) secrets = options.secrets;
     provider = new FakeProvider({ root: join(dir, "cloud"), githubBase: "file:///nowhere" });
@@ -306,7 +313,7 @@ describe("the main process handlers", () => {
       provider,
       secrets,
       db,
-      log: createLog(() => undefined),
+      log: createLog((line) => logLines.push(line)),
       github: {
         repos: async (token, query) => [{ fullName: `o/${query ?? "r"}-${token.length}` }],
         cliToken: async () => ({
@@ -328,6 +335,7 @@ describe("the main process handlers", () => {
     ipc = new FakeIpcMain();
     emitted = [];
     quit = [];
+    logLines = [];
     manager = {
       list: vi.fn(() => []),
       open: vi.fn(async () => ({ sessionId: ID })),
@@ -394,6 +402,7 @@ describe("the main process handlers", () => {
   it("saves the secrets, and forgets the token when the GitHub CLI is chosen", async () => {
     const save = {
       githubAuth: "token",
+      claudeAuth: "api-key",
       anthropicApiKey: "sk-ant-1",
       githubToken: "github_pat_1",
       sessionEnv: { NPM_TOKEN: "npm_1" },
@@ -401,7 +410,9 @@ describe("the main process handlers", () => {
     expect(await ipc.invoke("secrets:save", save)).toEqual({ kind: "ok", value: { ok: true } });
     expect(secrets.get(SECRET_NAMES.githubToken)).toBe("github_pat_1");
     expect(secrets.getJson(SECRET_NAMES.sessionEnv)).toEqual({ NPM_TOKEN: "npm_1" });
-    expect(await ipc.invoke("secrets:save", { githubAuth: "gh-cli" })).toEqual({
+    expect(
+      await ipc.invoke("secrets:save", { githubAuth: "gh-cli", claudeAuth: "api-key" }),
+    ).toEqual({
       kind: "ok",
       value: { ok: true },
     });
@@ -413,8 +424,9 @@ describe("the main process handlers", () => {
 
   // Spec 0001 AC-18: Settings clears the variables by saving none
   it("forgets the variables when an empty set is saved", async () => {
-    await ipc.invoke("secrets:save", { githubAuth: "token", sessionEnv: { NPM_TOKEN: "npm_1" } });
-    expect(await ipc.invoke("secrets:save", { githubAuth: "token", sessionEnv: {} })).toEqual({
+    const base = { githubAuth: "token", claudeAuth: "api-key" };
+    await ipc.invoke("secrets:save", { ...base, sessionEnv: { NPM_TOKEN: "npm_1" } });
+    expect(await ipc.invoke("secrets:save", { ...base, sessionEnv: {} })).toEqual({
       kind: "ok",
       value: { ok: true },
     });
@@ -425,11 +437,136 @@ describe("the main process handlers", () => {
   it("refuses to save secrets without a keyring, saying why", async () => {
     register({ secrets: new MemorySecrets(false) });
     expect(
-      await ipc.invoke("secrets:save", { githubAuth: "token", anthropicApiKey: "sk-ant-1" }),
+      await ipc.invoke("secrets:save", {
+        githubAuth: "token",
+        claudeAuth: "api-key",
+        anthropicApiKey: "sk-ant-1",
+      }),
     ).toEqual({
       kind: "ok",
       value: { ok: false, error: "no-keyring", reason: "No keyring is available." },
     });
+  });
+
+  // Spec 0002 AC-1: Settings opens on the choice, or on the default for a profile that hasn't
+  // made one
+  it("gives Settings how Claude Code signs in: the choice, else the key if one is saved", async () => {
+    expect(await ipc.invoke("settings:get")).toMatchObject({
+      kind: "ok",
+      value: { claudeAuth: "subscription" },
+    });
+    secrets.set(SECRET_NAMES.anthropicApiKey, "sk-ant-1");
+    expect(await ipc.invoke("settings:get")).toMatchObject({ value: { claudeAuth: "api-key" } });
+    await ipc.invoke("secrets:save", { githubAuth: "token", claudeAuth: "subscription" });
+    expect(await ipc.invoke("settings:get")).toMatchObject({
+      value: { claudeAuth: "subscription" },
+    });
+    expect(loadSettings(db).claudeAuth).toBe("subscription");
+    // Switching to the subscription keeps the key, for switching back.
+    expect(secrets.get(SECRET_NAMES.anthropicApiKey)).toBe("sk-ant-1");
+  });
+
+  // Spec 0002 AC-1: only saving credentials changes the choice, so AC-8's check can't be skipped
+  it("keeps the stored choice when Settings are saved", async () => {
+    await ipc.invoke("secrets:save", { githubAuth: "token", claudeAuth: "subscription" });
+    await ipc.invoke("settings:save", {
+      idleMinutes: 60,
+      githubAuth: "token",
+      claudeAuth: "api-key",
+    });
+    expect(loadSettings(db)).toMatchObject({ idleMinutes: 60, claudeAuth: "subscription" });
+  });
+
+  // Spec 0002 AC-7: a subscription token is refused as a variable, in either mode, and nothing
+  // is saved
+  it.each(["subscription", "api-key"] as const)(
+    "refuses a CLAUDE_CODE_OAUTH_TOKEN variable in %s mode, saving nothing",
+    async (claudeAuth) => {
+      const result = await ipc.invoke("secrets:save", {
+        githubAuth: "token",
+        claudeAuth,
+        githubToken: "github_pat_1",
+        sessionEnv: { NPM_TOKEN: "npm_1", CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-x" },
+      });
+      expect(result).toEqual({
+        kind: "ok",
+        value: { ok: false, error: "variable", reason: OAUTH_TOKEN_MESSAGE },
+      });
+      expect(secrets.has(SECRET_NAMES.sessionEnv)).toBe(false);
+      expect(secrets.has(SECRET_NAMES.githubToken)).toBe(false);
+      expect(loadSettings(db).claudeAuth).toBeUndefined();
+    },
+  );
+
+  // Spec 0002 AC-8: in subscription mode, a variable that bills around the subscription is
+  // refused, naming it: being added, already saved, or when switching to the subscription
+  it("refuses variables that bill around the subscription, added or already saved", async () => {
+    const refused = (name: string) => ({
+      kind: "ok",
+      value: { ok: false, error: "variable", reason: billingVariableMessage(name) },
+    });
+    expect(
+      await ipc.invoke("secrets:save", {
+        githubAuth: "token",
+        claudeAuth: "subscription",
+        sessionEnv: { ANTHROPIC_API_KEY: "sk-ant-1" },
+      }),
+    ).toEqual(refused("ANTHROPIC_API_KEY"));
+    expect(secrets.has(SECRET_NAMES.sessionEnv)).toBe(false);
+
+    // Saved with the key, then switching to the subscription without sending the variables.
+    await ipc.invoke("secrets:save", {
+      githubAuth: "token",
+      claudeAuth: "api-key",
+      sessionEnv: { CLAUDE_CODE_USE_BEDROCK: "1" },
+    });
+    expect(
+      await ipc.invoke("secrets:save", { githubAuth: "token", claudeAuth: "subscription" }),
+    ).toEqual(refused("CLAUDE_CODE_USE_BEDROCK"));
+    expect(loadSettings(db).claudeAuth).toBe("api-key");
+
+    // Clearing the variables while switching works.
+    expect(
+      await ipc.invoke("secrets:save", {
+        githubAuth: "token",
+        claudeAuth: "subscription",
+        sessionEnv: {},
+      }),
+    ).toEqual({ kind: "ok", value: { ok: true } });
+    expect(loadSettings(db).claudeAuth).toBe("subscription");
+  });
+
+  // Spec 0002 AC-8: saving Settings on the subscription is refused with such a variable already
+  // saved, as an earlier version could leave it, even when no credential is being saved
+  it("refuses to save Settings on the subscription with a billing variable already saved", async () => {
+    secrets.setJson(SECRET_NAMES.sessionEnv, { NPM_TOKEN: "npm_1", ANTHROPIC_API_KEY: "sk-ant-1" });
+    expect(await ipc.invoke("settings:get")).toMatchObject({
+      value: { claudeAuth: "subscription" },
+    });
+    expect(await ipc.invoke("settings:save", { idleMinutes: 60, githubAuth: "token" })).toEqual({
+      kind: "ok",
+      value: {
+        ok: false,
+        errors: { variables: billingVariableMessage("ANTHROPIC_API_KEY") },
+      },
+    });
+    expect(loadSettings(db).idleMinutes).toBe(120);
+
+    // With the key it's allowed.
+    secrets.set(SECRET_NAMES.anthropicApiKey, "sk-ant-1");
+    expect(await ipc.invoke("settings:save", { idleMinutes: 60, githubAuth: "token" })).toEqual({
+      kind: "ok",
+      value: { ok: true, setup: { state: "incomplete" } },
+    });
+    expect(loadSettings(db).idleMinutes).toBe(60);
+  });
+
+  // Spec 0002 AC-6: what the Developer types, the pasted sign-in code included, is never logged
+  it("never logs terminal input", () => {
+    const marker = "pasted-login-code-EXAMPLE-31337";
+    ipc.send("terminal:input", { sessionId: ID, data: `${marker}\r` });
+    expect(manager.input).toHaveBeenCalledWith(ID, `${marker}\r`);
+    expect(logLines.join("\n")).not.toContain(marker);
   });
 
   // Spec 0001 AC-1: the subscription, region and size must come from Azure's lists
@@ -500,7 +637,7 @@ describe("the main process handlers", () => {
       kind: "ok",
       value: [{ fullName: "o/x-16" }],
     });
-    await ipc.invoke("secrets:save", { githubAuth: "gh-cli" });
+    await ipc.invoke("secrets:save", { githubAuth: "gh-cli", claudeAuth: "api-key" });
     expect(await ipc.invoke("github:repos", {})).toMatchObject({
       kind: "error",
       message: expect.stringContaining("gh auth login"),

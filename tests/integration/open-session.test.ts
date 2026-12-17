@@ -3,10 +3,19 @@ import { relative, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { SECRET_NAMES } from "../../src/core/secrets/secret-store";
 import { SessionError } from "../../src/core/sessions/session-manager";
+import {
+  BILLING_VARIABLES,
+  billingVariableMessage,
+  type ClaudeAuth,
+} from "../../src/core/settings/claude-auth";
+import { getSession } from "../../src/core/store/sessions";
 import { loadSettings, saveSettings } from "../../src/core/store/settings";
 import {
+  CLAUDE_CREDENTIAL,
+  CREDENTIALS_FILE,
   filesContaining,
   IDENTITY,
+  loginThroughTerminal,
   makeSessionEnv,
   SECRET_VALUES,
   SECRETS,
@@ -143,6 +152,9 @@ describe("what opening needs first", () => {
 
   // Spec 0001 AC-3: the credentials must be set before a session starts
   it("refuses without an Anthropic API key or GitHub token", async () => {
+    // Updated: with no key saved and no choice made, a profile now signs in with the Claude
+    // subscription (spec 0002 AC-1), so the key is chosen first.
+    saveSettings(env.db, { ...loadSettings(env.db), claudeAuth: "api-key" });
     env.secrets.delete(SECRET_NAMES.anthropicApiKey);
     await expect(env.manager.open("o/r")).rejects.toMatchObject({
       reason: "credentials",
@@ -180,4 +192,109 @@ describe("what opening needs first", () => {
       await expect(env.manager.open(repo), repo).rejects.toMatchObject({ reason: "settings" });
     }
   });
+});
+
+function chooseClaudeAuth(claudeAuth: ClaudeAuth): void {
+  saveSettings(env.db, { ...loadSettings(env.db), claudeAuth });
+}
+
+/** What the app sent to the VM's write-secrets on its stdin. */
+function sentSecrets(id: string): { anthropicApiKey?: string; env: Record<string, string> } {
+  const write = env.provider.vmCommands(id).find((c) => c.command === "ccc-agent write-secrets");
+  return JSON.parse(write!.stdin);
+}
+
+describe("opening a session on the Claude subscription", () => {
+  beforeEach(() => chooseClaudeAuth("subscription"));
+
+  // Spec 0002 AC-2: no Anthropic secret is needed, and the session records how it signs in
+  it("opens with no API key saved, and records that it signs in with the subscription", async () => {
+    env.secrets.delete(SECRET_NAMES.anthropicApiKey);
+    const { sessionId } = await env.manager.open("o/r");
+    expect((await env.waitFor(sessionId, ["running", "failed"])).state).toBe("running");
+    expect(getSession(env.db, sessionId)?.claudeAuth).toBe("subscription");
+  });
+
+  // Spec 0002 AC-3: the VM gets no Anthropic key, even with one saved for the other choice
+  it("gives the VM no API key, even with one saved", async () => {
+    const { sessionId } = await env.manager.open("o/r");
+    expect((await env.waitFor(sessionId, ["running", "failed"])).state).toBe("running");
+    const sent = sentSecrets(sessionId);
+    expect(sent).not.toHaveProperty("anthropicApiKey");
+    expect(sent.env).toEqual(SECRETS.env);
+  });
+
+  // Spec 0002 AC-3: Claude Code runs in the repo, signed out, with no key on the VM and no way to
+  // get one from the app
+  it("starts Claude Code signed out, with no key on the VM and no apiKeyHelper", async () => {
+    const { sessionId } = await env.manager.open("o/r");
+    await env.waitFor(sessionId, ["running"]);
+    const screen = await env.attach(sessionId);
+    await expect.poll(() => screen.text).toContain("Not logged in · Please run /login");
+    expect(screen.text).toContain("Fake Claude Code in o/r");
+    const onVm = readFileSync(env.provider.vmPath(sessionId, "/run/ccc/secrets.json"), "utf8");
+    expect(JSON.parse(onVm)).not.toHaveProperty("anthropicApiKey");
+    const settings = JSON.parse(
+      readFileSync(env.provider.vmPath(sessionId, "/home/dev/.claude/settings.json"), "utf8"),
+    );
+    expect(settings).not.toHaveProperty("apiKeyHelper");
+    expect(filesContaining(env.provider.vmPath(sessionId, "/"), [SECRETS.anthropicApiKey])).toEqual(
+      [],
+    );
+  });
+
+  // Spec 0002 AC-4: the Developer signs in through the terminal. The app types nothing into it
+  // and runs nothing that reads the sign-in
+  it("signs in with /login typed and pasted through the terminal, the app typing and reading nothing of it", async () => {
+    const { sessionId } = await env.manager.open("o/r");
+    await env.waitFor(sessionId, ["running"]);
+    const screen = await env.attach(sessionId);
+    await expect.poll(() => screen.text).toContain("Not logged in · Please run /login");
+    await loginThroughTerminal(env, sessionId, screen);
+    // Any keystroke of the app's own would have had its own answer before the sign-in.
+    const beforeLogin = screen.text.split("Paste code here")[0]!;
+    expect(beforeLogin.split("Please run /login")).toHaveLength(2);
+    env.manager.input(sessionId, "hello\r");
+    await expect.poll(() => screen.text).toContain("You said: hello");
+    expect(readFileSync(env.provider.vmPath(sessionId, CREDENTIALS_FILE), "utf8")).toContain(
+      CLAUDE_CREDENTIAL,
+    );
+    for (const { command, stdin } of env.provider.vmCommands(sessionId)) {
+      expect(`${command} ${stdin}`).not.toMatch(/credentials|claude auth|setup-token|login/i);
+    }
+  });
+
+  // Spec 0002 AC-8: a variable that would bill around the subscription stops the start, with the
+  // same message as Settings, before anything is created
+  it.each(BILLING_VARIABLES)(
+    "doesn't start with %s saved, says why, and creates nothing",
+    async (name) => {
+      env.secrets.setJson(SECRET_NAMES.sessionEnv, { ...SECRETS.env, [name]: "1" });
+      await expect(env.manager.open("o/r")).rejects.toMatchObject({
+        reason: "settings",
+        message: billingVariableMessage(name),
+      });
+      expect(env.provider.sessionIds()).toEqual([]);
+      expect(env.manager.list()).toEqual([]);
+    },
+  );
+});
+
+describe("a saved Claude subscription token", () => {
+  // Spec 0002 AC-7: no session gets one, whichever the choice
+  it.each(["subscription", "api-key"] as const)(
+    "never reaches a session that signs in with %s",
+    async (claudeAuth) => {
+      chooseClaudeAuth(claudeAuth);
+      const token = "sk-ant-oat01-EXAMPLEexampleEXAMPLEexample";
+      env.secrets.setJson(SECRET_NAMES.sessionEnv, {
+        ...SECRETS.env,
+        CLAUDE_CODE_OAUTH_TOKEN: token,
+      });
+      const { sessionId } = await env.manager.open("o/r");
+      expect((await env.waitFor(sessionId, ["running", "failed"])).state).toBe("running");
+      expect(sentSecrets(sessionId).env).toEqual(SECRETS.env);
+      expect(env.provider.vmCommands(sessionId).some((c) => c.stdin.includes(token))).toBe(false);
+    },
+  );
 });

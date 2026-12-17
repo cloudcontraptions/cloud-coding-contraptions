@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { parseSetupStatus, type SetupStatus } from "../../agent/status";
 import type { SshConnection } from "../ssh/connection";
+import type { ClaudeAuth } from "../settings/claude-auth";
 
 /** What the app asks the VM's agent to do, and the answers, which are checked: the VM is untrusted. */
 
@@ -52,7 +53,8 @@ export type WipPushResult = z.infer<typeof pushSchema>["pushed"];
 
 /** What `write-secrets` takes on stdin. */
 export interface VmSecrets {
-  anthropicApiKey: string;
+  /** None for a session that signs in with a Claude subscription (spec 0002 AC-3). */
+  anthropicApiKey?: string;
   githubToken: string;
   env: Record<string, string>;
 }
@@ -64,6 +66,8 @@ export interface VmSessionInfo {
   gitName: string;
   gitEmail: string;
   idleMinutes: number;
+  /** How Claude Code signs in: no apiKeyHelper for "subscription" (spec 0002). */
+  claudeAuth: ClaudeAuth;
 }
 
 /** An agent command that failed, with the agent's own message. */

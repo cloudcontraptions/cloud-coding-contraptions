@@ -27,6 +27,8 @@ const session = (
   stillBilled: false,
   checkFailed: false,
   orphan,
+  // Updated: a summary says how its Claude Code signs in (spec 0002).
+  claudeAuth: orphan ? null : "api-key",
 });
 
 // Updated: the count names the orphan tabs too (T36), and counts VMs shut down but still

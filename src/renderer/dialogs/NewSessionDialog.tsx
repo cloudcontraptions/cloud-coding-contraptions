@@ -25,7 +25,10 @@ async function checkReadiness(): Promise<Readiness> {
   if (!settings.subscriptionId || !settings.region || !settings.vmSize) {
     missing.push("an Azure subscription, region and VM size");
   }
-  if (!secrets.set.anthropicApiKey) missing.push("an Anthropic API key");
+  // On the Claude subscription, Claude Code signs in in the tab: no key is needed (spec 0002 AC-2).
+  if (settings.claudeAuth === "api-key" && !secrets.set.anthropicApiKey) {
+    missing.push("an Anthropic API key");
+  }
   if (settings.githubAuth === "token" && !secrets.set.githubToken) missing.push("a GitHub token");
   return missing.length > 0 ? { kind: "incomplete", missing } : { kind: "ready" };
 }

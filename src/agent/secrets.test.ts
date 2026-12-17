@@ -43,6 +43,23 @@ describe("write-secrets", () => {
     }
   });
 
+  // Spec 0002 AC-3: a subscription session's VM gets no Anthropic key, and has none to give
+  it("accepts secrets without an API key, and then has no key to print", async () => {
+    sys = testSystem();
+    const withoutKey = { githubToken: SECRETS.githubToken, env: SECRETS.env };
+    sys.stdin = JSON.stringify(withoutKey);
+    await writeSecrets(sys);
+    expect(readSecrets(sys)).toEqual(withoutKey);
+    expect(readFileSync(join(sys.paths.run, "secrets.json"), "utf8")).not.toContain("anthropic");
+    expect(() => apiKey(sys)).toThrow("This session signs in with a Claude subscription");
+  });
+
+  it("refuses an empty API key", async () => {
+    sys = testSystem();
+    sys.stdin = JSON.stringify({ ...SECRETS, anthropicApiKey: "" });
+    await expect(writeSecrets(sys)).rejects.toThrow(/anthropicApiKey/);
+  });
+
   // Spec 0001 AC-5: Claude Code's apiKeyHelper gets the key without it being in any config file
   it("prints the API key for Claude Code's apiKeyHelper", async () => {
     sys = testSystem();

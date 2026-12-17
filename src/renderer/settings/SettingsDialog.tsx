@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { sessionEnvProblem, type ClaudeAuth } from "../../core/settings/claude-auth";
 import {
   ENV_COUNT_MAX,
   ENV_NAME,
@@ -37,7 +38,11 @@ function credentialError(value: string, what: string): string | undefined {
   return undefined;
 }
 
-function envErrors(rows: EnvRow[]): Errors {
+/** The choice's hint, word for word from spec 0002 AC-1. */
+const SUBSCRIPTION_HINT =
+  "Sign in with /login in each new session's tab. Your Claude sign-in stays between Claude Code and Anthropic: the app never asks for it or keeps it. Claude Code keeps it on the session's VM until the session ends.";
+
+function envErrors(rows: EnvRow[], claudeAuth: ClaudeAuth): Errors {
   const errors: Errors = {};
   const used = rows.filter((r) => r.name || r.value);
   if (used.length > ENV_COUNT_MAX) errors.env = `At most ${ENV_COUNT_MAX} variables.`;
@@ -49,6 +54,12 @@ function envErrors(rows: EnvRow[]): Errors {
       errors[key] = "Use letters, digits and underscores, not starting with a digit.";
     } else if (seen.has(row.name)) errors[key] = `${row.name} is used twice.`;
     else if (new Blob([row.value]).size > ENV_VALUE_MAX) errors[key] = "At most 32 KB.";
+    else {
+      // A subscription token, or on the subscription a variable that bills something else
+      // (spec 0002 AC-7, AC-8). The main process checks again, with the saved ones too.
+      const problem = sessionEnvProblem({ [row.name]: row.value }, claudeAuth);
+      if (problem) errors[key] = problem;
+    }
     seen.add(row.name);
   }
   return errors;
@@ -75,6 +86,7 @@ function SettingsForm({ close }: { close(): void }) {
   const [vmSize, setVmSize] = useState("");
   const [idle, setIdle] = useState(String(IDLE_MINUTES_DEFAULT));
   const [githubAuth, setGithubAuth] = useState<Settings["githubAuth"]>("token");
+  const [claudeAuth, setClaudeAuth] = useState<ClaudeAuth>("subscription");
   const [apiKey, setApiKey] = useState("");
   const [token, setToken] = useState("");
   const [rows, setRows] = useState<EnvRow[]>([]);
@@ -100,6 +112,7 @@ function SettingsForm({ close }: { close(): void }) {
         setVmSize(settings.vmSize ?? "");
         setIdle(String(settings.idleMinutes));
         setGithubAuth(settings.githubAuth);
+        setClaudeAuth(settings.claudeAuth);
       })
       .catch((err: unknown) => live && setFailure(messageOf(err)));
     return () => {
@@ -173,11 +186,12 @@ function SettingsForm({ close }: { close(): void }) {
   async function save(event: FormEvent) {
     event.preventDefault();
     if (saving || !stored) return;
-    const key = apiKey.trim();
+    // The key field shows only for the key, so a key typed before switching isn't saved.
+    const key = claudeAuth === "api-key" ? apiKey.trim() : "";
     const pat = githubAuth === "token" ? token.trim() : "";
     const idleMinutes = Number(idle);
     const found: Errors = {
-      ...envErrors(rows),
+      ...envErrors(rows, claudeAuth),
       apiKey: credentialError(key, "API key"),
       token: credentialError(pat, "token"),
     };
@@ -196,9 +210,11 @@ function SettingsForm({ close }: { close(): void }) {
     try {
       const env = rows.filter((r) => r.name || r.value);
       const anySecret = !!key || !!pat || env.length > 0;
-      if (anySecret || (keyring && githubAuth !== stored.githubAuth)) {
+      const choiceChanged = githubAuth !== stored.githubAuth || claudeAuth !== stored.claudeAuth;
+      if (anySecret || (keyring && choiceChanged)) {
         const result = await invoke("secrets:save", {
           githubAuth,
+          claudeAuth,
           ...(key && { anthropicApiKey: key }),
           ...(pat && { githubToken: pat }),
           ...(env.length > 0 && {
@@ -206,20 +222,25 @@ function SettingsForm({ close }: { close(): void }) {
           }),
         });
         if (!result.ok) {
-          setFailure(result.reason);
+          // A refused variable is shown with the variables (spec 0002 AC-7, AC-8).
+          if (result.error === "variable") setErrors({ env: result.reason });
+          else setFailure(result.reason);
           return;
         }
       }
       const settings: Settings = {
         idleMinutes,
         githubAuth,
+        claudeAuth,
         ...(subscriptionId && { subscriptionId }),
         ...(region && { region }),
         ...(vmSize && { vmSize }),
       };
       const result = await invoke("settings:save", settings);
       if (!result.ok) {
-        setErrors(result.errors);
+        // A refused saved variable shows with the variables (spec 0002 AC-8).
+        const { variables, ...fields } = result.errors;
+        setErrors({ ...fields, ...(variables && { env: variables }) });
         return;
       }
       setStored(settings);
@@ -242,6 +263,7 @@ function SettingsForm({ close }: { close(): void }) {
     try {
       const result = await invoke("secrets:save", {
         githubAuth: stored.githubAuth,
+        claudeAuth: stored.claudeAuth,
         sessionEnv: {},
       });
       if (!result.ok) setFailure(result.reason);
@@ -435,31 +457,66 @@ function SettingsForm({ close }: { close(): void }) {
             Kept encrypted with this computer&apos;s keychain. On a session&apos;s VM they&apos;re
             only in memory, never on its disk.
           </p>
-          <div className="field">
-            <label htmlFor={field("apiKey")}>Anthropic API key</label>
-            <input
-              id={field("apiKey")}
-              type="password"
-              autoComplete="off"
-              spellCheck={false}
-              disabled={!keyring}
-              value={apiKey}
-              placeholder={
-                secrets?.set.anthropicApiKey ? "Type a new key to replace it" : "sk-ant-…"
-              }
-              aria-describedby={describedBy("apiKey")}
-              onChange={(e) => {
-                edited();
-                setApiKey(e.target.value);
-              }}
-            />
-            <p className="hint" id={field("apiKey-hint")}>
-              {secrets?.set.anthropicApiKey ? "API key saved." : "No API key saved."} Claude Code in
-              each session uses it. A key in a workspace with a spend limit is best: anything
-              running in a session can read it.
+          <fieldset className="field">
+            <legend>Claude Code</legend>
+            <label className="choice">
+              <input
+                type="radio"
+                name={field("claudeAuth")}
+                checked={claudeAuth === "subscription"}
+                disabled={!keyring}
+                aria-describedby={field("subscription-hint")}
+                onChange={() => {
+                  edited();
+                  setClaudeAuth("subscription");
+                }}
+              />
+              My Claude subscription
+            </label>
+            <p className="hint choice-hint" id={field("subscription-hint")}>
+              {SUBSCRIPTION_HINT}
             </p>
-            {errorOf("apiKey")}
-          </div>
+            <label className="choice">
+              <input
+                type="radio"
+                name={field("claudeAuth")}
+                checked={claudeAuth === "api-key"}
+                disabled={!keyring}
+                onChange={() => {
+                  edited();
+                  setClaudeAuth("api-key");
+                }}
+              />
+              An Anthropic API key
+            </label>
+            {claudeAuth === "api-key" && (
+              <div className="field nested">
+                <label htmlFor={field("apiKey")}>Anthropic API key</label>
+                <input
+                  id={field("apiKey")}
+                  type="password"
+                  autoComplete="off"
+                  spellCheck={false}
+                  disabled={!keyring}
+                  value={apiKey}
+                  placeholder={
+                    secrets?.set.anthropicApiKey ? "Type a new key to replace it" : "sk-ant-…"
+                  }
+                  aria-describedby={describedBy("apiKey")}
+                  onChange={(e) => {
+                    edited();
+                    setApiKey(e.target.value);
+                  }}
+                />
+                <p className="hint" id={field("apiKey-hint")}>
+                  {secrets?.set.anthropicApiKey ? "API key saved." : "No API key saved."} Claude
+                  Code in each session uses it. A key in a workspace with a spend limit is best:
+                  anything running in a session can read it.
+                </p>
+                {errorOf("apiKey")}
+              </div>
+            )}
+          </fieldset>
 
           <fieldset className="field">
             <legend>GitHub</legend>
@@ -573,7 +630,11 @@ function SettingsForm({ close }: { close(): void }) {
               {errors[`env-${row.id}`] && <p className="field-error">{errors[`env-${row.id}`]}</p>}
             </div>
           ))}
-          {errors.env && <p className="field-error">{errors.env}</p>}
+          {errors.env && (
+            <p className="field-error" role="alert">
+              {errors.env}
+            </p>
+          )}
           <div className="row-actions">
             <button
               type="button"

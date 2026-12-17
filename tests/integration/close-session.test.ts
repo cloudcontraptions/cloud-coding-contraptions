@@ -12,7 +12,16 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { git } from "./helpers/github";
 import { remoteTranscriptDir } from "../../src/core/sessions/transcript";
-import { makeSessionEnv, SECRET_VALUES, type SessionEnv } from "./helpers/session-env";
+import { SECRET_NAMES, sessionKeySecret } from "../../src/core/secrets/secret-store";
+import { loadSettings, saveSettings } from "../../src/core/store/settings";
+import {
+  CLAUDE_CREDENTIAL,
+  LOGIN_CODE,
+  loginThroughTerminal,
+  makeSessionEnv,
+  SECRET_VALUES,
+  type SessionEnv,
+} from "./helpers/session-env";
 
 let env: SessionEnv;
 afterEach(async () => env.cleanup());
@@ -623,5 +632,42 @@ describe("closing a session the app can't reach", () => {
     expect(await env.manager.close("orphan01")).toEqual({ closing: true });
     await env.waitForGone("orphan01");
     expect(env.provider.sessionIds()).toEqual([]);
+  });
+});
+
+describe("closing a subscription session the Developer signed in to", () => {
+  beforeEach(async () => {
+    env = await makeSessionEnv();
+    saveSettings(env.db, { ...loadSettings(env.db), claudeAuth: "subscription" });
+  });
+
+  // Spec 0002 AC-6: the Claude sign-in existed only on the VM. After the close, it's in none of
+  // the app's settings, stored data, logs, secrets or the saved transcript
+  it("leaves the Claude sign-in in nothing the app keeps", async () => {
+    const { id, name } = await running();
+    const screen = await env.attach(id);
+    await expect.poll(() => screen.text).toContain("Not logged in");
+    await loginThroughTerminal(env, id, screen);
+    env.manager.input(id, "a prompt after signing in\r");
+    await expect.poll(() => screen.text).toContain("You said: a prompt after signing in");
+
+    await env.manager.close(id);
+    await env.waitForGone(id);
+    nothingLeft(id);
+    const saved = readFileSync(join(env.dir, "transcripts", name, "fake-session.jsonl"), "utf8");
+    expect(saved).toContain("a prompt after signing in");
+
+    const signIn = [LOGIN_CODE, CLAUDE_CREDENTIAL];
+    for (const file of profileFiles(env.dir)) {
+      const content = readFileSync(file);
+      for (const value of signIn)
+        expect(content.includes(value), `${value} in ${file}`).toBe(false);
+    }
+    const log = env.logLines.join("\n");
+    for (const value of signIn) expect(log).not.toContain(value);
+    for (const secret of [...Object.values(SECRET_NAMES), sessionKeySecret(id)]) {
+      const value = env.secrets.get(secret) ?? "";
+      for (const part of signIn) expect(value).not.toContain(part);
+    }
   });
 });

@@ -14,6 +14,7 @@ const COLUMNS: Record<keyof SessionRecord, string> = {
   state: "state",
   step: "step",
   error: "error",
+  claudeAuth: "claude_auth",
   createdAt: "created_at",
   updatedAt: "updated_at",
 };

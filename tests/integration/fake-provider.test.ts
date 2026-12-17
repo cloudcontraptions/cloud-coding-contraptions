@@ -1,7 +1,8 @@
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { FakeClaude } from "../../src/core/providers/fake/fake-claude";
 import { FakeProvider } from "../../src/core/providers/fake/fake-provider";
 import type { AccountSettings, SessionVm, SessionVmSpec } from "../../src/core/providers/provider";
 import {
@@ -284,5 +285,84 @@ describe("the fake provider's failures and seeds", () => {
       signedIn: true,
       account: { objectId: ACCOUNT.ownerId },
     });
+  });
+});
+
+describe("the fake Claude Code", () => {
+  let home: string;
+  let claude: FakeClaude | undefined;
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), "ccc-fake-claude-"));
+  });
+  afterEach(() => {
+    claude?.exit();
+    claude = undefined;
+    removeTree(home);
+  });
+
+  function start(): { screen: () => string } {
+    let text = "";
+    claude = new FakeClaude({
+      cwd: join(home, "work", "o", "r"),
+      repo: "o/r",
+      home,
+      env: { GH_TOKEN: "github_pat_EXAMPLE" },
+      resume: false,
+      tickMs: 60_000,
+    });
+    claude.attach((data) => (text += data));
+    return { screen: () => text };
+  }
+
+  function claudeSettings(settings: object): void {
+    mkdirSync(join(home, ".claude"), { recursive: true });
+    writeFileSync(join(home, ".claude", "settings.json"), JSON.stringify(settings));
+  }
+
+  const credentials = () => join(home, ".claude", ".credentials.json");
+
+  // Spec 0002 AC-3: with no key and no sign-in, it says it isn't signed in, like Claude Code
+  it("starts signed out without a key or a sign-in, and asks for /login", () => {
+    const { screen } = start();
+    expect(screen()).toContain("Not logged in · Please run /login");
+    claude!.write("hello\r");
+    expect(screen()).not.toContain("You said: hello");
+    expect(screen().split("Please run /login")).toHaveLength(3);
+  });
+
+  it("has a key when Claude Code's settings give it an apiKeyHelper", () => {
+    claudeSettings({ apiKeyHelper: "/usr/local/bin/ccc-agent api-key" });
+    const { screen } = start();
+    expect(screen()).toContain("Signed in with an API key");
+    claude!.write("hello\r");
+    expect(screen()).toContain("You said: hello");
+  });
+
+  // Spec 0002 AC-4: /login shows a link, takes the pasted code, and keeps the sign-in where Claude
+  // Code does on Linux, readable by the session user only
+  it("signs in with /login and a pasted code, keeping a fake credential in ~/.claude", () => {
+    claudeSettings({});
+    const { screen } = start();
+    claude!.write("/login\r");
+    expect(screen()).toContain("https://claude.ai/oauth/authorize?fake=1");
+    expect(screen()).toContain("Paste code here if prompted > ");
+    expect(existsSync(credentials())).toBe(false);
+    claude!.write("fake-code-123\r");
+    expect(screen()).toContain("Login successful");
+    const saved = JSON.parse(readFileSync(credentials(), "utf8"));
+    expect(saved.claudeAiOauth.accessToken).toBe("sk-ant-oat01-fake-fake-code-123");
+    if (process.platform !== "win32") expect(statSync(credentials()).mode & 0o777).toBe(0o600);
+    claude!.write("hello\r");
+    expect(screen()).toContain("You said: hello");
+  });
+
+  // Spec 0002 AC-5: started again, it reads its sign-in and needs no new /login
+  it("starts signed in when it finds its credential", () => {
+    mkdirSync(join(home, ".claude"), { recursive: true });
+    writeFileSync(credentials(), JSON.stringify({ claudeAiOauth: { accessToken: "x" } }));
+    const { screen } = start();
+    expect(screen()).toContain("Signed in with your Claude subscription");
+    claude!.write("hello\r");
+    expect(screen()).toContain("You said: hello");
   });
 });

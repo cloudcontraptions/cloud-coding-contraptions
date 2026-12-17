@@ -541,6 +541,11 @@ fieldset > legend {
   margin-top: 0.5rem;
 }
 
+/* A hint under one choice of a group, lined up with its label. */
+.choice-hint {
+  margin: 0 0 0.3rem 1.6rem;
+}
+
 .choice {
   display: flex;
   align-items: center;

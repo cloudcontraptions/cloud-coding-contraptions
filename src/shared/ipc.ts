@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { CLAUDE_AUTHS } from "../core/settings/claude-auth";
 import { sessionEnvSchema, settingsSchema } from "../core/settings/settings";
 import type { EventChannel, InvokeChannel, SendChannel } from "./channels";
 
@@ -81,6 +82,8 @@ export const sessionSummary = z.object({
   stillBilled: z.boolean(),
   checkFailed: z.boolean(),
   orphan: z.boolean(),
+  /** How its Claude Code signs in (spec 0002); null for an orphan, which has no record. */
+  claudeAuth: z.enum(CLAUDE_AUTHS).nullable(),
 });
 export type SessionSummary = z.infer<typeof sessionSummary>;
 
@@ -91,6 +94,8 @@ const settingsErrors = z.object({
   vmSize: z.string().optional(),
   idleMinutes: z.string().optional(),
   githubAuth: z.string().optional(),
+  /** A saved session variable this mode refuses, named (spec 0002 AC-8). */
+  variables: z.string().optional(),
 });
 
 /** Whether the chosen subscription and region are ready for sessions (AC-1). */
@@ -103,7 +108,11 @@ export const accountSetup = z.union([
 ]);
 
 export const invokeSchemas = {
-  "settings:get": { request: z.undefined(), response: settingsSchema },
+  "settings:get": {
+    request: z.undefined(),
+    // The choice, or the default for a profile that hasn't made one (spec 0002 AC-1).
+    response: settingsSchema.extend({ claudeAuth: z.enum(CLAUDE_AUTHS) }),
+  },
   "settings:save": {
     request: settingsSchema,
     response: z.union([
@@ -128,6 +137,8 @@ export const invokeSchemas = {
       .object({
         anthropicApiKey: credential.optional(),
         githubAuth: z.enum(["token", "gh-cli"]),
+        /** Saved with the credentials, so the variables are always checked against it (AC-8). */
+        claudeAuth: z.enum(CLAUDE_AUTHS),
         githubToken: credential.optional(),
         sessionEnv: sessionEnvSchema.optional(),
       })
@@ -135,6 +146,8 @@ export const invokeSchemas = {
     response: z.union([
       okTrue,
       z.object({ ok: z.literal(false), error: z.literal("no-keyring"), reason: z.string() }),
+      /** A session variable the app refuses to store, or to use in this mode (AC-7, AC-8). */
+      z.object({ ok: z.literal(false), error: z.literal("variable"), reason: z.string() }),
     ]),
   },
   "azure:status": {

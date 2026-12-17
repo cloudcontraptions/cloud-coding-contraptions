@@ -3,6 +3,8 @@ import { redactSecrets, type Log } from "../core/log";
 import type { CloudProvider } from "../core/providers/provider";
 import { SECRET_NAMES, type Secrets } from "../core/secrets/secret-store";
 import { messageOf, SessionError, type SessionManager } from "../core/sessions/session-manager";
+import { resolveClaudeAuth, sessionEnvProblem } from "../core/settings/claude-auth";
+import { sessionEnvSchema } from "../core/settings/settings";
 import type { Db } from "../core/store/db";
 import { loadSettings, saveSettings } from "../core/store/settings";
 import {
@@ -107,8 +109,18 @@ export function registerIpcHandlers(ipc: IpcMainLike, deps: IpcDeps): () => void
     }
   }
 
+  /** The session variables saved, or none when the keychain can't open them. */
+  function savedSessionEnv(): Record<string, string> {
+    if (!secrets.availability().available) return {};
+    return sessionEnvSchema.safeParse(secrets.getJson(SECRET_NAMES.sessionEnv) ?? {}).data ?? {};
+  }
+
   const handlers: InvokeHandlers = {
-    "settings:get": async () => loadSettings(db),
+    "settings:get": async () => {
+      const settings = loadSettings(db);
+      const hasKey = secrets.has(SECRET_NAMES.anthropicApiKey);
+      return { ...settings, claudeAuth: resolveClaudeAuth(settings, hasKey) };
+    },
     "settings:save": async (settings) => {
       const { subscriptionId, region, vmSize } = settings;
       const stored = loadSettings(db);
@@ -133,8 +145,15 @@ export function registerIpcHandlers(ipc: IpcMainLike, deps: IpcDeps): () => void
           }
         }
       }
+      // A variable saved by an earlier version that this mode refuses: Settings refuses to save
+      // until it's cleared or the key is chosen (spec 0002 AC-8).
+      const mode = resolveClaudeAuth(stored, secrets.has(SECRET_NAMES.anthropicApiKey));
+      const problem = sessionEnvProblem(savedSessionEnv(), mode);
+      if (problem) errors.variables = problem;
       if (Object.keys(errors).length > 0) return { ok: false, errors };
-      saveSettings(db, settings);
+      // Only saving the credentials changes how Claude Code signs in, so the variables are
+      // always checked against it (spec 0002 AC-8).
+      saveSettings(db, { ...settings, claudeAuth: stored.claudeAuth });
       const setup =
         subscriptionId && region
           ? await manager.prepare({ subscriptionId, region })
@@ -157,6 +176,11 @@ export function registerIpcHandlers(ipc: IpcMainLike, deps: IpcDeps): () => void
       if (!availability.available) {
         return { ok: false, error: "no-keyring", reason: availability.reason };
       }
+      // The variables being saved, or with none sent, the ones already saved: switching to the
+      // subscription with a refused one saved is refused too (spec 0002 AC-7, AC-8).
+      const env = request.sessionEnv ?? savedSessionEnv();
+      const problem = sessionEnvProblem(env, request.claudeAuth);
+      if (problem) return { ok: false, error: "variable", reason: problem };
       const values = [
         request.anthropicApiKey,
         request.githubToken,
@@ -172,7 +196,11 @@ export function registerIpcHandlers(ipc: IpcMainLike, deps: IpcDeps): () => void
         if (Object.keys(request.sessionEnv).length === 0) secrets.delete(SECRET_NAMES.sessionEnv);
         else secrets.setJson(SECRET_NAMES.sessionEnv, request.sessionEnv);
       }
-      saveSettings(db, { ...loadSettings(db), githubAuth: request.githubAuth });
+      saveSettings(db, {
+        ...loadSettings(db),
+        githubAuth: request.githubAuth,
+        claudeAuth: request.claudeAuth,
+      });
       return { ok: true };
     },
     "azure:status": async () => {

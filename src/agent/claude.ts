@@ -1,6 +1,7 @@
 // Claude Code's settings are written here and nowhere else, so a change in Claude Code is one edit.
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { refusedVariables } from "../core/settings/claude-auth";
 import { isRecord, readJson, writeFileAtomic } from "./files";
 import { readSecrets } from "./secrets";
 import { parseSessionInfo, repoDir, requireSession, saveSession } from "./session";
@@ -49,7 +50,9 @@ export async function configureClaude(sys: System): Promise<{ ok: true }> {
   const settings = readJson(settingsFile);
   const merged = isRecord(settings) ? settings : {};
   const hooks = isRecord(merged.hooks) ? merged.hooks : {};
-  merged.apiKeyHelper = `${agent} api-key`;
+  // A subscription session's Claude Code signs in with /login, and gets no key from the app.
+  if (info.claudeAuth === "api-key") merged.apiKeyHelper = `${agent} api-key`;
+  else delete merged.apiKeyHelper;
   merged.hooks = {
     ...hooks,
     UserPromptSubmit: withOurHook(hooks.UserPromptSubmit, `${agent} hook prompt`),
@@ -114,6 +117,9 @@ export function claudeLaunch(sys: System, resume: boolean): ClaudeLaunch {
   delete env.ANTHROPIC_API_KEY;
   delete env.ANTHROPIC_AUTH_TOKEN;
   Object.assign(env, secrets.env, { GH_TOKEN: secrets.githubToken });
+  // Even if one got past Settings: no subscription token, and in subscription mode nothing that
+  // bills around the subscription (spec 0002 AC-7, AC-8).
+  for (const name of refusedVariables(info.claudeAuth)) delete env[name];
   return {
     command: sys.paths.claudeBin,
     args: resume ? ["--continue"] : [],

@@ -123,6 +123,8 @@ export function App() {
             key={session.id}
             session={session}
             active={session.id === shownId}
+            signInNote={tabs.signInNotes.includes(session.id)}
+            onDismissNote={(id) => dispatch({ type: "dismiss-note", id })}
             onClose={closeSession}
             onDeleteWithoutSaving={(sessionId, error, reason) =>
               setUnreachable({ sessionId, error, reason })

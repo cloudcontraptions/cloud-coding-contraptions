@@ -5,7 +5,8 @@ import { azureNames, resourceGroupName } from "../../src/core/sessions/names";
 import type { SessionRecord, SessionState } from "../../src/core/sessions/types";
 import { getSession, insertSession } from "../../src/core/store/sessions";
 import { generateKeyPair } from "../../src/core/ssh/keys";
-import { makeSessionEnv, type SessionEnv } from "./helpers/session-env";
+import { loadSettings, saveSettings } from "../../src/core/store/settings";
+import { loginThroughTerminal, makeSessionEnv, type SessionEnv } from "./helpers/session-env";
 
 let env: SessionEnv;
 beforeEach(async () => (env = await makeSessionEnv()));
@@ -37,6 +38,7 @@ function leftover(id: string, state: SessionState, options: { vm?: boolean } = {
     state,
     step: state === "creating" ? "create-vm" : state === "preparing" ? "clone" : null,
     error: state === "failed" ? "QuotaExceeded" : null,
+    claudeAuth: "api-key",
     createdAt: now,
     updatedAt: now,
   };
@@ -279,5 +281,41 @@ describe("starting the app again", () => {
       error: expect.stringContaining("az login"),
     });
     expect(env.provider.sessionIds()).toEqual([id]);
+  });
+});
+
+describe("a subscription session the Developer signed in to", () => {
+  async function signedIn(): Promise<string> {
+    saveSettings(env.db, { ...loadSettings(env.db), claudeAuth: "subscription" });
+    const id = await running();
+    const screen = await env.attach(id);
+    await expect.poll(() => screen.text).toContain("Not logged in");
+    await loginThroughTerminal(env, id, screen);
+    return id;
+  }
+
+  // Spec 0002 AC-5: after the app quits and starts again, Claude Code is still signed in
+  it("is still signed in when the app starts again", async () => {
+    const id = await signedIn();
+    await env.manager.shutdown();
+    const restarted = env.newManager();
+    await restarted.start();
+    const screen = await env.attach(id, restarted);
+    restarted.input(id, "hello again\r");
+    await expect.poll(() => screen.text).toContain("You said: hello again");
+  });
+
+  // Spec 0002 AC-5: a Claude Code started again with --continue reads its sign-in, with no new
+  // /login
+  it("starts Claude Code again signed in when it stopped meanwhile", async () => {
+    const id = await signedIn();
+    await env.manager.shutdown();
+    env.provider.killClaude(id);
+    const restarted = env.newManager();
+    await restarted.start();
+    const screen = await env.attach(id, restarted);
+    await expect.poll(() => screen.text).toContain("Fake Claude Code (continued) in o/r");
+    expect(screen.text).toContain("Signed in with your Claude subscription");
+    expect(screen.text).not.toContain("Not logged in");
   });
 });

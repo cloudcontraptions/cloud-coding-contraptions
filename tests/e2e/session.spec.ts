@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  chooseClaudeAuth,
   configureApp,
   keys,
   launchApp,
@@ -135,6 +136,8 @@ test("the New session dialog and the tabs have labels and roles", async () => {
 test("New session asks for Settings first when they aren't finished", async () => {
   await app.close();
   app = await launchApp();
+  // Updated: on the Claude subscription no key is needed (spec 0002), so the key is chosen.
+  await chooseClaudeAuth(app, "api-key");
   const page = app.window;
   await page.getByRole("button", { name: "New session" }).click();
   const dialog = page.getByRole("dialog", { name: "New session" });
@@ -394,4 +397,45 @@ test("a push rejected twice with the same error shows the error both times", asy
     await expect(error).toHaveCount(0);
   }
   expect(app.cloud.provider.sessionIds()).toEqual([sessionId]);
+});
+
+const SIGN_IN_NOTE =
+  "Sign in to Claude Code with your Claude subscription: type /login and follow its steps.";
+
+// Spec 0002 AC-2, AC-3: on the subscription with no key saved, New session asks for nothing more,
+// and the new tab says to sign in with /login until it's dismissed
+test("on the Claude subscription, a session opens with no key and says to sign in with /login", async () => {
+  await app.close();
+  app = await launchApp();
+  await configureApp(app, { claudeAuth: "subscription" });
+  const page = app.window;
+
+  await page.getByRole("button", { name: "New session" }).click();
+  const dialog = page.getByRole("dialog", { name: "New session" });
+  await expect(dialog.getByRole("radio", { name: "ccc-test/demo" })).toBeVisible();
+  await expect(dialog).not.toContainText("Finish Settings first");
+  await expect(dialog).not.toContainText("API key");
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+
+  const { panel } = await runningSession(page, "ccc-test/demo");
+  await expect(terminalText(panel)).toContainText("Not logged in · Please run /login");
+  const note = panel.getByRole("status").filter({ hasText: SIGN_IN_NOTE });
+  await expect(note).toBeVisible();
+  // The note sits above the terminal, which still takes input.
+  await panel.locator(".xterm").click();
+  await page.keyboard.type("hello");
+  await page.keyboard.press("Enter");
+  await expect(terminalText(panel)).toContainText("Not logged in");
+
+  // Dismiss by keyboard.
+  await note.getByRole("button", { name: "Dismiss" }).focus();
+  await page.keyboard.press("Enter");
+  await expect(panel.getByText(SIGN_IN_NOTE)).toHaveCount(0);
+});
+
+// Spec 0002 AC-3: a session signing in with the key shows no note
+test("a session signing in with the API key shows no sign-in note", async () => {
+  const { panel } = await runningSession(app.window, "ccc-test/demo");
+  await expect(terminalText(panel)).toContainText("Signed in with an API key");
+  await expect(panel.getByText(SIGN_IN_NOTE)).toHaveCount(0);
 });

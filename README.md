@@ -26,7 +26,7 @@ You need:
 
 - **Node 24** or later. pnpm comes through Corepack, which ships with Node.
 - **The Azure CLI**, signed in with `az login`, and a subscription you can create VMs in (see "Setting up Azure").
-- **An Anthropic API key.** One in a workspace with a spend limit is best: anything running in a session can read it.
+- **A Claude plan or an Anthropic API key.** With a Claude plan (Pro, Max, Ultra, Team or Enterprise), you sign in with `/login` in each new session's tab, and the app never sees your sign-in. With an API key, one in a workspace with a spend limit is best: anything running in a session can read it.
 - **GitHub access:** a fine-grained personal access token with "Contents: read and write" on the repos you'll work on, or the GitHub CLI signed in (`gh auth login`).
 - **On Linux, a keyring** (GNOME Keyring or KWallet). The app stores your tokens only when the OS keychain protects them.
 
@@ -37,7 +37,7 @@ corepack pnpm install
 corepack pnpm dev
 ```
 
-In the app, open **Settings**: choose a subscription, region and VM size, then enter your API key and GitHub token. Then choose **New session** (Ctrl+Shift+T, or ⌘T on macOS) and pick a repo.
+In the app, open **Settings**: choose a subscription, region and VM size, choose how Claude Code signs in (**My Claude subscription**, or **An Anthropic API key** and the key), and enter your GitHub token. Then choose **New session** (Ctrl+Shift+T, or ⌘T on macOS) and pick a repo. On your Claude subscription, type `/login` in the new tab and follow its steps: select its link and copy it (Ctrl+Shift+C, or ⌘C on macOS), sign in in your browser, and paste the code back (Ctrl+Shift+V, or ⌘V).
 
 **Costs.** A running session on the suggested size (8 vCPUs, 32 GB) costs about $0.38 an hour in East US, at pay-as-you-go prices. A stopped one costs about $0.03 an hour for its disk and IP address. A session stops itself after sitting idle for the idle limit in Settings (2 hours to start with), and closing its tab deletes it.
 

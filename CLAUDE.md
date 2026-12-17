@@ -51,4 +51,4 @@ Features go through the spec workflow in `specs/README.md`: `/spec-new`, `/spec-
 
 ## Current Status
 
-Spec 0001 (session tabs on Azure) is done: the app runs from source on Windows, macOS and Linux. A `pnpm test:live` run on Azure is still owed before its pull request (`specs/0001-session-tabs-on-azure/check.md`). Spec 0002 (sign in with a Claude subscription) is next. Installers, signing and updates follow (`docs/design.md`, "Roadmap").
+Spec 0001 (session tabs on Azure) is done: the app runs from source on Windows, macOS and Linux. A `pnpm test:live` run on Azure is still owed before its pull request (`specs/0001-session-tabs-on-azure/check.md`). Spec 0002 (sign in with a Claude subscription) is done, on a branch made from spec 0001's: its live run and a manual `/login` check are owed before its pull request (`specs/0002-claude-subscription-sign-in/check.md`). Installers, signing and updates follow (`docs/design.md`, "Roadmap").

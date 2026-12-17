@@ -13,6 +13,10 @@ export const STEPS: [Step, string][] = [
   ["start-claude", "Starting Claude Code"],
 ];
 
+/** What a new subscription session's tab says until it's dismissed (spec 0002 AC-3). */
+export const SIGN_IN_NOTE =
+  "Sign in to Claude Code with your Claude subscription: type /login and follow its steps.";
+
 export const tabId = (id: string) => `tab-${id}`;
 export const panelId = (id: string) => `panel-${id}`;
 
@@ -41,11 +45,16 @@ function Progress({ session }: { session: SessionSummary }) {
 export function SessionTab({
   session,
   active,
+  signInNote = false,
+  onDismissNote,
   onClose,
   onDeleteWithoutSaving,
 }: {
   session: SessionSummary;
   active: boolean;
+  /** Says to sign in with /login: a subscription session this window saw finish starting. */
+  signInNote?: boolean;
+  onDismissNote?(id: string): void;
   onClose(id: string): Promise<void>;
   /** The last close couldn't save the transcript: asks, then deletes without saving. */
   onDeleteWithoutSaving(id: string, error: string, reason: DeleteReason): void;
@@ -177,6 +186,14 @@ export function SessionTab({
                 </button>
               </div>
             )
+          )}
+          {signInNote && (
+            <div className="banner terminal-banner" role="status">
+              <span>{SIGN_IN_NOTE}</span>
+              <button type="button" onClick={() => onDismissNote?.(session.id)}>
+                Dismiss
+              </button>
+            </div>
           )}
           <Terminal
             sessionId={session.id}

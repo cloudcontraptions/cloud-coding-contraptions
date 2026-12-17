@@ -1,5 +1,12 @@
 import type { GitHubIdentity } from "../github/github";
 import { SECRET_NAMES, sessionKeySecret } from "../secrets/secret-store";
+import {
+  OAUTH_TOKEN_VARIABLE,
+  refusedVariables,
+  resolveClaudeAuth,
+  sessionEnvProblem,
+  type ClaudeAuth,
+} from "../settings/claude-auth";
 import { sessionEnvSchema, type Settings } from "../settings/settings";
 import { generateKeyPair, type KeyPair } from "../ssh/keys";
 import { listSessions } from "../store/sessions";
@@ -25,17 +32,30 @@ export interface OpenPlan {
   region: string;
   vmSize: string;
   idleMinutes: number;
+  /** How its Claude Code signs in, recorded with the session (spec 0002 AC-9). */
+  claudeAuth: ClaudeAuth;
   secrets: VmSecrets;
   identity: GitHubIdentity;
 }
 
-/** The secrets a session's VM gets: the API key, the GitHub token and the Developer's variables. */
-export async function vmSecrets(ctx: SessionContext, settings: Settings): Promise<VmSecrets> {
+/**
+ * The secrets a session's VM gets: the GitHub token, the Developer's variables and, for a session
+ * that signs in with the key, the API key. A subscription session gets no key, even with one saved
+ * (spec 0002 AC-3). Variables Claude Code must never get in the session's mode are left out; a new
+ * session (`opening`) with one that would bill around the subscription doesn't start (AC-8).
+ */
+export async function vmSecrets(
+  ctx: SessionContext,
+  settings: Settings,
+  claudeAuth: ClaudeAuth,
+  options: { opening?: boolean } = {},
+): Promise<VmSecrets> {
   const { secrets, github } = ctx.deps;
   const availability = secrets.availability();
   if (!availability.available) throw new SessionError(availability.reason, "credentials");
-  const anthropicApiKey = secrets.get(SECRET_NAMES.anthropicApiKey);
-  if (!anthropicApiKey) {
+  const anthropicApiKey =
+    claudeAuth === "api-key" ? secrets.get(SECRET_NAMES.anthropicApiKey) : undefined;
+  if (claudeAuth === "api-key" && !anthropicApiKey) {
     throw new SessionError("Add your Anthropic API key in Settings first.", "credentials");
   }
   let githubToken: string;
@@ -60,8 +80,23 @@ export async function vmSecrets(ctx: SessionContext, settings: Settings): Promis
       "credentials",
     );
   }
-  ctx.addSecrets([anthropicApiKey, githubToken, ...Object.values(env.data)]);
-  return { anthropicApiKey, githubToken, env: env.data };
+  if (options.opening) {
+    // A saved subscription token is deleted at startup and never sent; it doesn't stop a start.
+    const others = Object.fromEntries(
+      Object.entries(env.data).filter(([name]) => name !== OAUTH_TOKEN_VARIABLE),
+    );
+    const problem = sessionEnvProblem(others, claudeAuth);
+    if (problem) throw new SessionError(problem, "settings");
+  }
+  const refused = refusedVariables(claudeAuth);
+  const sessionEnv = Object.fromEntries(
+    Object.entries(env.data).filter(([name]) => !refused.includes(name)),
+  );
+  ctx.addSecrets([...(anthropicApiKey ? [anthropicApiKey] : []), githubToken]);
+  ctx.addSecrets(Object.values(env.data));
+  return anthropicApiKey
+    ? { anthropicApiKey, githubToken, env: sessionEnv }
+    : { githubToken, env: sessionEnv };
 }
 
 /** Checks what opening needs: a valid repo, Settings, the cloud sign-in and the credentials. */
@@ -76,7 +111,11 @@ export async function planOpen(ctx: SessionContext, repo: string): Promise<OpenP
     );
   }
   await ctx.signIn();
-  const secrets = await vmSecrets(ctx, settings);
+  const claudeAuth = resolveClaudeAuth(
+    settings,
+    ctx.deps.secrets.has(SECRET_NAMES.anthropicApiKey),
+  );
+  const secrets = await vmSecrets(ctx, settings, claudeAuth, { opening: true });
   let identity: GitHubIdentity;
   try {
     identity = await ctx.deps.github.identity(secrets.githubToken);
@@ -89,6 +128,7 @@ export async function planOpen(ctx: SessionContext, repo: string): Promise<OpenP
     region,
     vmSize,
     idleMinutes: settings.idleMinutes,
+    claudeAuth,
     secrets,
     identity,
   };
@@ -126,6 +166,7 @@ export function createSessionRecord(ctx: SessionContext, plan: OpenPlan): NewSes
     state: "creating",
     step: "create-vm",
     error: null,
+    claudeAuth: plan.claudeAuth,
     createdAt: now,
     updatedAt: now,
   });
@@ -207,6 +248,7 @@ export async function runOpen(
       gitName: plan.identity.name,
       gitEmail: plan.identity.email,
       idleMinutes: plan.idleMinutes,
+      claudeAuth: plan.claudeAuth,
     });
     await agent.clone();
     signal.throwIfAborted();

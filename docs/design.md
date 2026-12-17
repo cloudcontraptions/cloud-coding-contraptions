@@ -60,7 +60,7 @@ The `core` code (sessions, providers, ssh, secrets interface, store, selector) h
 
 ### The VM agent
 
-`ccc-agent` (`src/agent`) is a small Node program built with the app and delivered in each VM's custom data. The app talks to it only over SSH, by running its commands: first-boot progress, writing the secrets (on stdin), configuring Claude Code and git, cloning, starting Claude Code, listing unsaved work and pushing it to a `wip/` branch. A systemd timer runs its idle check, and Claude Code runs it to read the API key. It answers in JSON, and the app treats every answer as untrusted.
+`ccc-agent` (`src/agent`) is a small Node program built with the app and delivered in each VM's custom data. The app talks to it only over SSH, by running its commands: first-boot progress, writing the secrets (on stdin), configuring Claude Code and git, cloning, starting Claude Code, listing unsaved work and pushing it to a `wip/` branch. A systemd timer runs its idle check, and in API key mode Claude Code runs it to read the API key. It answers in JSON, and the app treats every answer as untrusted.
 
 ### Providers
 
@@ -105,7 +105,7 @@ On Azure, each installation of the app gets one resource group per region, named
 ```
 
 1. **Creating.** The app generates the session's SSH key pair and an SSH host key, then creates the VM. Its custom data carries only the public key, the host key, the setup script and the agent. It never carries a token: the cloud keeps a copy. On the VM only root can read custom data. IMDS user data isn't used, because every process on the VM can read it.
-2. **Preparing.** The app connects over SSH, verifying the host key it generated, so the first connection can't be intercepted. It writes the session's tokens to memory-only storage on the VM: `/run/ccc`, a tmpfs owned by `dev` with mode 700, holding a file with mode 600. Session VMs have no swap, so memory holding a token never reaches the disk. Claude Code gets its API key through its `apiKeyHelper` setting, which runs the agent to read it, so there's no key prompt and no key in Claude Code's config files. Then the app clones the repo and starts `claude` in a tmux session. The tab shows progress for each step.
+2. **Preparing.** The app connects over SSH, verifying the host key it generated, so the first connection can't be intercepted. It writes the session's tokens to memory-only storage on the VM: `/run/ccc`, a tmpfs owned by `dev` with mode 700, holding a file with mode 600. Session VMs have no swap, so memory holding a token never reaches the disk. In API key mode, Claude Code gets its API key through its `apiKeyHelper` setting, which runs the agent to read it, so there's no key prompt and no key in Claude Code's config files. A session on the user's Claude subscription gets no key and no `apiKeyHelper`: Claude Code starts signed out, and the user signs in with `/login` in the tab. Then the app clones the repo and starts `claude` in a tmux session. The tab shows progress for each step.
 3. **Running.** The tab is an xterm.js terminal attached to the tmux session over SSH. Disconnecting never stops Claude Code.
 4. **Closing.** When the tab closes or Claude Code exits, the app lists uncommitted and unpushed work. It pushes it to a `wip/` branch or discards it, as the user chooses. Then it copies the Claude Code transcript to the computer, and deletes the VM.
 5. **Detached and stopped.** A VM with no client connected for the idle limit stops itself, keeping its disk, and costs no compute while stopped. AWS and Google Cloud stop a VM when its OS shuts down. On Azure an OS shutdown leaves the VM allocated and billed, so the VM's managed identity has a role, scoped to that VM only, that lets it deallocate itself. A stopped VM loses `/run/ccc`, so Resume writes the secrets again.
@@ -117,13 +117,13 @@ Every VM uses the same paths, so a saved transcript can resume on a new VM in an
 | For | Kept on the computer | Given to the VM |
 |---|---|---|
 | The cloud control plane | Nothing: the cloud CLI's own sign-in | Nothing |
-| Claude Code | One of three options: an Anthropic API key; the user's cloud's own Claude, through Claude Code's Bedrock, Vertex AI or Microsoft Foundry mode, signed in by the VM's identity; or a claude.ai token (open question below) | A key or token goes into the tmpfs file. With the cloud's own Claude, nothing: the VM's identity signs in. |
+| Claude Code | An Anthropic API key, or nothing: with the user's own Claude subscription, they sign in with `/login` inside each session, through Anthropic's own flow (spec 0002). The user's cloud's own Claude, through Claude Code's Bedrock, Vertex AI or Microsoft Foundry mode signed in by the VM's identity, is a later option. | The key, in the tmpfs file. On the subscription, nothing: Claude Code keeps the user's sign-in on the VM's disk until the session ends. |
 | GitHub | A fine-grained personal access token, or the user's GitHub CLI sign-in | The token, in the tmpfs file. git uses it through gh's credential helper. |
 | Cloud access from inside a session | Nothing | The VM's own identity (Azure managed identity, AWS instance role, Google service account), with only the roles the user grants |
 
 Anything running in a session can read that session's tokens: a repo can carry a prompt injection. So the app recommends narrow tokens: a GitHub token limited to the repos the user works on, and a Claude API key in a workspace with a spend limit.
 
-**Open question.** Anthropic doesn't let third-party apps offer claude.ai sign-in without approval. Until that's settled with Anthropic, the app doesn't ship a claude.ai option. Users can still set any environment variable for their sessions themselves.
+**Claude sign-in.** Anthropic's terms ([Legal and compliance](https://code.claude.com/docs/en/legal-and-compliance.md), "Authentication and credential use") don't let third-party apps offer claude.ai sign-in, or collect, store or pass on claude.ai credentials or tokens. They allow a user signing in to the unmodified Claude Code binary with their own subscription, where a platform hosts it. So the app never asks for a Claude sign-in, never types into or reads `/login`, and never stores a subscription token: it refuses `CLAUDE_CODE_OAUTH_TOKEN` as a session variable, and deletes one an earlier version saved. Users can set any other environment variable for their sessions; on the subscription, the app also refuses the ones that would make Claude Code bill something else (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and the Bedrock, Vertex AI and Foundry switches).
 
 ### Automatic cloud choice (later spec)
 
@@ -142,7 +142,7 @@ The default setup script starts from the Cloud Contraptions dev VM's `setup.sh`:
 - **Renderer:** context isolation on, Node integration off, sandboxed, a strict Content-Security-Policy, no remote content. IPC goes through a typed allowlist in the preload script.
 - **Network:** SSH is the only inbound port, open only to the user's current public IP. The app updates the rule when the IP changes. Sign-in is by key only.
 - **Host keys:** generated by the app and pinned, never trusted on first use.
-- **Secrets:** `safeStorage` on the computer, memory-only storage on the VM (`/run/ccc`, with no swap), never in custom data, logs or the SQLite file.
+- **Secrets:** `safeStorage` on the computer, memory-only storage on the VM (`/run/ccc`, with no swap), never in custom data, logs or the SQLite file. A Claude subscription sign-in is the exception the app never touches: Claude Code keeps it on the session VM's disk, which is deleted with the session (see "Credentials").
 - **Claude Code's folder trust:** the VM setup marks the session's repo folder, and only that folder, as trusted in Claude Code, so a new tab opens on Claude Code and not its "Do you trust this folder?" prompt. The repo's own `.claude` settings, hooks and MCP servers then run without that warning. That reaches nothing a prompt-injected repo couldn't already: anything running in a session can read its tokens (see "Credentials"), and the VM is the boundary.
 - **Disks:** Azure's default encryption at rest, not encryption at host (see "Providers").
 - **Roles:** `roles/` holds a minimal custom role for the app's own actions in each cloud: on Azure, `roles/azure/ccc-app.json`, assigned with a condition that lets it assign only the VM's self-stop role (`roles/azure/ccc-session-stop.json`). The AWS IAM policy and Google custom role come with those clouds.

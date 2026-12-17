@@ -3,8 +3,7 @@ import { sessionEnvSchema } from "../settings/settings";
 import { loadSettings } from "../store/settings";
 import type { SessionVm } from "../providers/provider";
 import { AgentError, type AgentClient, type UnsavedWork } from "./agent-client";
-import { vmSecrets } from "./open";
-import { isStopped, startVm } from "./resume";
+import { isStopped, sessionSecrets, startVm } from "./resume";
 import { messageOf, SessionError, type SessionContext } from "./session-manager";
 import { saveTranscript } from "./transcript";
 
@@ -162,7 +161,7 @@ export async function chooseClose(
       const agent = await ctx.connect(id, ctx.signal(id), ctx.timing.retryMs);
       // A VM that stopped or rebooted lost its memory-only storage, and the push needs the
       // GitHub token from it (T46).
-      await agent.writeSecrets(await vmSecrets(ctx, loadSettings(ctx.deps.db)));
+      await agent.writeSecrets(await sessionSecrets(ctx, id));
       await agent.pushWip();
     } catch (err) {
       const error = `The push failed, so the VM is kept: ${ctx.redact(messageOf(err))}`;

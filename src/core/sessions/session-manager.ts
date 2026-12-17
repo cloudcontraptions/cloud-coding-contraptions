@@ -186,6 +186,7 @@ function orphanSummary({ vm, error }: Orphan): SessionSummary {
     stillBilled: vm.powerState === "off",
     checkFailed: false,
     orphan: true,
+    claudeAuth: null,
   };
 }
 
@@ -365,7 +366,7 @@ export class SessionManager {
       await this.checkStopped(id);
       throw err;
     }
-    await ensureClaude(this.ctx, agent);
+    await ensureClaude(this.ctx, id, agent);
     const terminal = await agent.connection.openTerminal("tmux attach-session -t claude", size);
     // Detached or attached again meanwhile.
     if (live.onData !== onData) {
@@ -505,6 +506,7 @@ export class SessionManager {
       stillBilled,
       checkFailed,
       orphan: false,
+      claudeAuth: record.claudeAuth,
     };
   }
 

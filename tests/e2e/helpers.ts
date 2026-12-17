@@ -69,16 +69,43 @@ interface Bridge {
   };
 }
 
-/** Saves working Settings and credentials through the app's own IPC, as Settings would. */
-export async function configureApp(app: LaunchedApp): Promise<void> {
-  await app.window.evaluate(async () => {
+/** Chooses how Claude Code signs in, saving nothing else, as Settings would. */
+export async function chooseClaudeAuth(
+  app: LaunchedApp,
+  claudeAuth: "api-key" | "subscription",
+): Promise<void> {
+  const result = await app.window.evaluate(
+    (claudeAuth) =>
+      (globalThis as unknown as Bridge).ccc.invoke("secrets:save", {
+        githubAuth: "token",
+        claudeAuth,
+      }),
+    claudeAuth,
+  );
+  if (result.kind !== "ok" || !result.value?.ok) {
+    throw new Error(`secrets:save failed: ${JSON.stringify(result)}`);
+  }
+}
+
+/**
+ * Saves working Settings and credentials through the app's own IPC, as Settings would. Claude
+ * Code signs in with an API key unless the subscription is asked for (then no key is saved).
+ */
+export async function configureApp(
+  app: LaunchedApp,
+  options: { claudeAuth?: "api-key" | "subscription" } = {},
+): Promise<void> {
+  const claudeAuth = options.claudeAuth ?? "api-key";
+  await app.window.evaluate(async (claudeAuth) => {
     const { ccc } = globalThis as unknown as Bridge;
     const steps: [string, unknown][] = [
       [
         "secrets:save",
         {
           githubAuth: "token",
-          anthropicApiKey: "sk-ant-api03-e2eTestKey",
+          // Updated: how Claude Code signs in is saved with the credentials (spec 0002).
+          claudeAuth,
+          ...(claudeAuth === "api-key" && { anthropicApiKey: "sk-ant-api03-e2eTestKey" }),
           githubToken: "github_pat_e2eTestToken",
         },
       ],
@@ -99,7 +126,7 @@ export async function configureApp(app: LaunchedApp): Promise<void> {
         throw new Error(`${channel} failed: ${JSON.stringify(result)}`);
       }
     }
-  });
+  }, claudeAuth);
 }
 
 export const mac = process.platform === "darwin";

@@ -5,7 +5,8 @@ import type { System } from "./system";
 
 /** What the app sends to the VM. Lives only in memory-only storage, readable by the session user. */
 export interface VmSecrets {
-  anthropicApiKey: string;
+  /** None for a session that signs in with a Claude subscription (spec 0002). */
+  anthropicApiKey?: string;
   githubToken: string;
   /** The Developer's variables for every session. */
   env: Record<string, string>;
@@ -17,7 +18,7 @@ const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 function parseSecrets(raw: unknown): VmSecrets {
   if (!isRecord(raw)) throw new Error("Invalid secrets: expected an object");
   const { anthropicApiKey, githubToken, env = {} } = raw;
-  if (typeof anthropicApiKey !== "string" || !anthropicApiKey)
+  if (anthropicApiKey !== undefined && (typeof anthropicApiKey !== "string" || !anthropicApiKey))
     throw new Error("Invalid secrets: anthropicApiKey must be a string");
   if (typeof githubToken !== "string" || !githubToken)
     throw new Error("Invalid secrets: githubToken must be a string");
@@ -26,7 +27,9 @@ function parseSecrets(raw: unknown): VmSecrets {
     if (!ENV_NAME.test(name) || typeof value !== "string")
       throw new Error("Invalid secrets: env has an invalid variable");
   }
-  return { anthropicApiKey, githubToken, env: env as Record<string, string> };
+  const secrets: VmSecrets = { githubToken, env: env as Record<string, string> };
+  if (anthropicApiKey !== undefined) secrets.anthropicApiKey = anthropicApiKey;
+  return secrets;
 }
 
 function secretsFile(sys: System): string {
@@ -63,5 +66,8 @@ export function readSecrets(sys: System): VmSecrets | undefined {
 export function apiKey(sys: System): string {
   const secrets = readSecrets(sys);
   if (!secrets) throw new Error("No secrets on this VM yet: reopen the session from the app");
+  if (!secrets.anthropicApiKey) {
+    throw new Error("This session signs in with a Claude subscription: it has no API key");
+  }
   return secrets.anthropicApiKey;
 }

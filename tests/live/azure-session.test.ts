@@ -25,7 +25,10 @@ const MINUTE = 60_000;
 const MISSING_SIZE = "Standard_D8as_v99";
 
 let env: LiveEnv;
-/** A: the session most checks use. B: the second session, which then sits idle. */
+/**
+ * A: the session most checks use, signing in with the API key. B: the second session, on the
+ * Claude subscription and never signed in (spec 0002), which then sits idle.
+ */
 let a: string;
 let b: string;
 let screenA: Screen;
@@ -84,9 +87,12 @@ describe.skipIf(!config)("a session on Azure", () => {
     async () => {
       const started = Date.now();
       a = await env.open(config!.repo);
-      // B gets the shortest idle limit, for the idle check later.
-      env.setSettings({ idleMinutes: 10 });
-      b = await env.open(config!.repo).finally(() => env.setSettings({ idleMinutes: 120 }));
+      // B gets the shortest idle limit, for the idle check later, and the Claude subscription
+      // (spec 0002): a signed-out session still stops when idle.
+      env.setSettings({ idleMinutes: 10, claudeAuth: "subscription" });
+      b = await env
+        .open(config!.repo)
+        .finally(() => env.setSettings({ idleMinutes: 120, claudeAuth: "api-key" }));
       for (const id of [a, b]) {
         const session = await env.waitFor(id, ["running", "failed"], 10 * MINUTE);
         expect(session, session.error ?? "").toMatchObject({ state: "running", error: null });
@@ -96,6 +102,57 @@ describe.skipIf(!config)("a session on Azure", () => {
       principals = { [a]: (await env.vm(a)).principalId, [b]: (await env.vm(b)).principalId };
     },
     15 * MINUTE,
+  );
+
+  // Spec 0002 AC-3, AC-9: B starts Claude Code signed out, with no Anthropic key on its VM, while
+  // A, opened with the key before the switch, still signs in with it
+  it(
+    "starts the subscription session signed out with no key, and leaves the key session on its key",
+    async () => {
+      const screenB = await env.attach(b);
+      await expect
+        .poll(() => screenB.text(), { timeout: 3 * MINUTE, interval: 2_000 })
+        .toMatch(/\S/);
+      await new Promise((resolve) => setTimeout(resolve, 5_000));
+      // What signed-out Claude Code shows isn't documented: the run records it (plan.md, "Risks").
+      console.info(`Session B's first screen:\n${screenB.text()}`);
+
+      const authStatus = async (id: string) => {
+        const shell = await env.shell(id);
+        try {
+          const result = await shell.exec(
+            `cd ~ && ~/.local/bin/claude auth status; echo "exit=$?"`,
+          );
+          return result.stdout;
+        } finally {
+          shell.close();
+        }
+      };
+      const statusB = await authStatus(b);
+      expect(statusB).toMatch(/"authMethod":\s*"none"/);
+      expect(statusB.trim()).toMatch(/exit=1$/);
+      const statusA = await authStatus(a);
+      expect(statusA).toMatch(/"authMethod":\s*"api_key_helper"/);
+      expect(statusA.trim()).toMatch(/exit=0$/);
+
+      // The key is in A's memory-only secrets, and nowhere in B's. The key goes on stdin.
+      const keyIn = async (id: string) => {
+        const shell = await env.shell(id);
+        try {
+          const result = await shell.exec(
+            `sudo bash -c 'f=$(mktemp -p /dev/shm); trap "rm -f $f" EXIT; cat > "$f"; ` +
+              `grep -rlsF -f "$f" /run/ccc >/dev/null; echo "found=$?"'`,
+            `${config!.anthropicApiKey}\n`,
+          );
+          return result.stdout.trim();
+        } finally {
+          shell.close();
+        }
+      };
+      expect(await keyIn(b)).toBe("found=1");
+      expect(await keyIn(a)).toBe("found=0");
+    },
+    10 * MINUTE,
   );
 
   // Spec 0001 AC-8: one session can't reach another

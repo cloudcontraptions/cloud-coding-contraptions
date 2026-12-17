@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { isClaudeAuth, type ClaudeAuth } from "../core/settings/claude-auth";
 import { isRecord, readJson, writeFileAtomic } from "./files";
 import type { System } from "./system";
 
@@ -10,6 +11,8 @@ export interface SessionInfo {
   gitName: string;
   gitEmail: string;
   idleMinutes: number;
+  /** How Claude Code signs in (spec 0002). A session configured before it used the key. */
+  claudeAuth: ClaudeAuth;
 }
 
 const REPO_PART = /^[A-Za-z0-9_.-]+$/;
@@ -35,7 +38,7 @@ function validLine(value: unknown, max = 200): value is string {
 
 export function parseSessionInfo(raw: unknown): SessionInfo {
   if (!isRecord(raw)) throw new Error("Invalid session: expected an object");
-  const { repo, sessionName, gitName, gitEmail, idleMinutes } = raw;
+  const { repo, sessionName, gitName, gitEmail, idleMinutes, claudeAuth = "api-key" } = raw;
   if (!validRepo(repo)) throw new Error("Invalid session: repo must be owner/name");
   if (typeof sessionName !== "string" || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(sessionName))
     throw new Error("Invalid session: sessionName");
@@ -48,7 +51,8 @@ export function parseSessionInfo(raw: unknown): SessionInfo {
     idleMinutes > 1440
   )
     throw new Error("Invalid session: idleMinutes");
-  return { repo, sessionName, gitName, gitEmail, idleMinutes };
+  if (!isClaudeAuth(claudeAuth)) throw new Error("Invalid session: claudeAuth");
+  return { repo, sessionName, gitName, gitEmail, idleMinutes, claudeAuth };
 }
 
 function sessionFile(sys: System): string {

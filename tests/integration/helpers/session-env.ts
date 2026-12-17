@@ -173,3 +173,25 @@ export function filesContaining(root: string, values: string[]): string[] {
   }
   return hits.sort();
 }
+
+/** What the Developer pastes into the fake /login, and the fake credential it becomes. */
+export const LOGIN_CODE = "fake-login-code-7f3a9c";
+export const CLAUDE_CREDENTIAL = `sk-ant-oat01-fake-${LOGIN_CODE}`;
+/** Where Claude Code keeps its sign-in on the VM (Linux). */
+export const CREDENTIALS_FILE = "/home/dev/.claude/.credentials.json";
+
+/**
+ * Signs the session's fake Claude Code in as the Developer would (spec 0002 AC-4): "/login", then
+ * the pasted code, typed through the attached terminal.
+ */
+export async function loginThroughTerminal(
+  env: SessionEnv,
+  id: string,
+  screen: { text: string },
+  manager = env.manager,
+): Promise<void> {
+  manager.input(id, "/login\r");
+  await expect.poll(() => screen.text).toContain("Paste code here if prompted > ");
+  manager.input(id, `${LOGIN_CODE}\r`);
+  await expect.poll(() => screen.text).toContain("Login successful");
+}

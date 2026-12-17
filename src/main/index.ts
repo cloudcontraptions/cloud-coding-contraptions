@@ -5,7 +5,8 @@ import { getIdentity, ghCliToken, listPushableRepos } from "../core/github/githu
 import { createFileLog } from "../core/log";
 import { PublicIpLookup } from "../core/net/public-ip";
 import { AzureProvider } from "../core/providers/azure/azure-provider";
-import { FileSecretStore } from "../core/secrets/secret-store";
+import { FileSecretStore, SECRET_NAMES } from "../core/secrets/secret-store";
+import { removeSavedOauthToken } from "../core/settings/claude-auth";
 import { SessionManager } from "../core/sessions/session-manager";
 import { openDb } from "../core/store/db";
 import type { EventChannel } from "../shared/channels";
@@ -116,6 +117,16 @@ function start(): void {
     isTrustedSender,
     onQuitAnswer: (quit) => guard.answer(quit),
   });
+
+  // A Claude subscription token an earlier version let the Developer save is deleted (spec 0002
+  // AC-7). Only its name is logged.
+  try {
+    if (secrets.availability().available) {
+      removeSavedOauthToken(secrets, SECRET_NAMES.sessionEnv, (message) => log.warn(message));
+    }
+  } catch (err) {
+    log.error("Checking the saved session variables at startup failed", err);
+  }
 
   win = createWindow(guard);
   // Finish what the last run left, and find the sessions to reopen (AC-12).
